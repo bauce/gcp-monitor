@@ -234,16 +234,50 @@ html, body {
 }
 
 .banner {
-  padding: 10px 14px;
+  padding: 8px 12px;
   border-radius: 10px;
-  font-size: 0.84rem;
+  font-size: 0.82rem;
+  line-height: 1.45;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   background: var(--warn-soft);
   color: var(--warn);
   border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+.banner-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.banner-close {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 0.85rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  opacity: 0.78;
+  transition: background 0.15s ease, opacity 0.15s ease;
+}
+
+.banner-close:hover {
+  opacity: 1;
+  background: rgba(245, 158, 11, 0.18);
 }
 
 .banner.banner-error {

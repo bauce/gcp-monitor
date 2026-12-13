@@ -3,6 +3,7 @@
   const DEFAULT_API_URL = "";
   const STORAGE_KEY = "gcp_monitor_settings_v1";
   const CACHE_PREFIX = "gcp_monitor_cache_v1_";
+  const DISMISSED_WARNINGS_KEY = "gcp_monitor_dismissed_warnings_v1";
 
   const state = {
     settings: loadSettings(),
@@ -11,6 +12,9 @@
     activeTab: "overview",
     freeTierGroup: "全部",
     deferredPrompt: null,
+    sessionDismissedWarnings: new Set(),
+    persistedDismissedWarnings: loadDismissedWarnings(),
+    visibleWarnings: [],
   };
 
   let currentAbortController = null;
@@ -62,6 +66,37 @@
     try {
       localStorage.setItem(getCacheKey(month), JSON.stringify(data));
     } catch (_) {}
+  }
+
+  function loadDismissedWarnings() {
+    try {
+      const raw = localStorage.getItem(DISMISSED_WARNINGS_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveDismissedWarnings() {
+    try {
+      const capped = state.persistedDismissedWarnings.slice(-30);
+      state.persistedDismissedWarnings = capped;
+      localStorage.setItem(DISMISSED_WARNINGS_KEY, JSON.stringify(capped));
+    } catch (_) {}
+  }
+
+  function isWarningDismissed(text) {
+    return state.sessionDismissedWarnings.has(text) || state.persistedDismissedWarnings.includes(text);
+  }
+
+  function dismissWarning(text) {
+    if (!text) return;
+    state.sessionDismissedWarnings.add(text);
+    if (!/无法连接|刷新失败|API Key/i.test(text) && !state.persistedDismissedWarnings.includes(text)) {
+      state.persistedDismissedWarnings.push(text);
+      saveDismissedWarnings();
+    }
   }
 
   function applyTheme(theme) {
@@ -377,6 +412,35 @@
     }
   }
 
+  function renderBanners(warnings) {
+    const bannerBox = document.getElementById("bannerContainer");
+    const visible = (warnings || []).filter((w) => !isWarningDismissed(w));
+    state.visibleWarnings = visible;
+
+    if (visible.length > 0) {
+      bannerBox.classList.remove("hidden");
+      bannerBox.innerHTML = visible
+        .map((w, idx) => {
+          const needsConfig = /演示|无法连接|刷新失败|API Key|未配置/i.test(w);
+          const actionBtn = needsConfig
+            ? `<button type="button" class="link-btn" data-action="open-settings">配置后端</button>`
+            : "";
+          return `
+          <div class="banner">
+            <span class="banner-text">${escapeHtml(w)}</span>
+            <div class="banner-actions">
+              ${actionBtn}
+              <button type="button" class="banner-close" data-action="dismiss-banner" data-warning-idx="${idx}" aria-label="关闭提醒" title="关闭提醒">✕</button>
+            </div>
+          </div>`;
+        })
+        .join("");
+    } else {
+      bannerBox.classList.add("hidden");
+      bannerBox.innerHTML = "";
+    }
+  }
+
   function renderAll() {
     const d = state.data;
     if (!d) return;
@@ -395,27 +459,7 @@
     srcEl.textContent = srcText;
     srcEl.className = `chip ${srcClass}`;
 
-    const bannerBox = document.getElementById("bannerContainer");
-    const warnings = d.meta?.warnings || [];
-    if (warnings.length > 0) {
-      bannerBox.classList.remove("hidden");
-      bannerBox.innerHTML = warnings
-        .map((w) => {
-          const needsConfig = /演示|无法连接|刷新失败|API Key|未配置/i.test(w);
-          const actionBtn = needsConfig
-            ? `<button type="button" class="link-btn" data-action="open-settings">配置后端</button>`
-            : "";
-          return `
-          <div class="banner">
-            <span>${escapeHtml(w)}</span>
-            ${actionBtn}
-          </div>`;
-        })
-        .join("");
-    } else {
-      bannerBox.classList.add("hidden");
-      bannerBox.innerHTML = "";
-    }
+    renderBanners(d.meta?.warnings || []);
 
     const s = d.summary || {};
     const cb = s.credits_breakdown || {};
@@ -817,6 +861,14 @@
     document.getElementById("bannerContainer").addEventListener("click", (e) => {
       if (e.target.closest('[data-action="open-settings"]')) {
         openSettings();
+        return;
+      }
+      const dismissBtn = e.target.closest('[data-action="dismiss-banner"]');
+      if (dismissBtn) {
+        const idx = Number(dismissBtn.getAttribute("data-warning-idx"));
+        const text = state.visibleWarnings[idx];
+        dismissWarning(text);
+        renderBanners(state.data?.meta?.warnings || []);
       }
     });
 
