@@ -1,6 +1,6 @@
 {
-  "name": "GCP 账单与用量监控",
-  "short_name": "GCP 监控",
+  "name": "GCP用量",
+  "short_name": "GCP用量",
   "description": "监控 Google Cloud 费用（含抵扣）、服务用量与 Always Free 免费额度使用情况",
   "start_url": "./",
   "scope": "./",
