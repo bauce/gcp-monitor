@@ -254,6 +254,141 @@ class BackendTests(unittest.TestCase):
         self.assertIn("1 台存活 · 1 台已删除", ce["usage_summary"])
         self.assertGreater(payload["summary"]["net_cost"], 7.0)
 
+    def test_parse_audit_insert_entries_and_deleted_spot_billing(self):
+        entries = [
+            # 无 request.machineType 的操作完成记录应跳过
+            {"protoPayload": {"request": {"name": "spot-box"}}},
+            {
+                "resource": {"labels": {"instance_id": "1001", "zone": "asia-east1-b"}},
+                "protoPayload": {
+                    "request": {
+                        "name": "spot-box",
+                        "machineType": "zones/asia-east1-b/machineTypes/e2-standard-2",
+                        "scheduling": {"provisioningModel": "SPOT"},
+                        "networkInterfaces": [{"accessConfigs": [{"networkTier": "STANDARD"}]}],
+                    }
+                },
+            },
+            {
+                "resource": {"labels": {"instance_id": "1002", "zone": "us-central1-a"}},
+                "protoPayload": {
+                    "request": {
+                        "name": "spot-micro",
+                        "machineType": "zones/us-central1-a/machineTypes/e2-micro",
+                        "scheduling": {"preemptible": True},
+                        "networkInterfaces": [],
+                    }
+                },
+            },
+        ]
+        parsed = backend._parse_audit_insert_entries(entries)
+        self.assertTrue(parsed["by_id"]["1001"]["is_spot"])
+        self.assertEqual(parsed["by_id"]["1001"]["machine_type"], "e2-standard-2")
+        self.assertTrue(parsed["by_id"]["1001"]["has_ext_ip"])
+        self.assertEqual(parsed["by_id"]["1001"]["network_tier"], "STANDARD")
+        self.assertTrue(parsed["by_id"]["1002"]["is_spot"])
+
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        inventory = {
+            "instances": [
+                {
+                    "id": "live-1", "name": "live-std", "region": "us-central1",
+                    "machine_type": "e2-small", "status": "RUNNING",
+                    "is_spot": False, "has_ext_ip": False, "network_tier": "STANDARD",
+                }
+            ],
+            "disks": [],
+            "unused_static_ips": 0,
+        }
+        vm_uptime_by_id = {"live-1": 100.0, "1001": 100.0, "1002": 100.0}
+        vm_meta_by_id = {
+            "1001": {"id": "1001", "name": "spot-box", "zone": "asia-east1-b", "region": "asia-east1"},
+            "1002": {"id": "1002", "name": "spot-micro", "zone": "us-central1-a", "region": "us-central1"},
+        }
+        payload = backend._build_monitoring_estimate(
+            "2026-12",
+            {"gce_uptime_total": 300.0},
+            vm_uptime_by_id,
+            {},
+            inventory,
+            [],
+            vm_meta_by_id=vm_meta_by_id,
+            deleted_vm_audit=parsed,
+            now=now,
+        )
+        svc_map = {s["service"]: s for s in payload["services"]}
+        ce = svc_map["Compute Engine (公开价估算)"]
+        sku_map = {s["sku"]: s for s in ce["skus"]}
+
+        # Spot e2-standard-2 按 30% 折扣估算（100 * 0.0670 * 1.12 * 0.30 ≈ 2.25）
+        spot_key = "spot-box (已删除 · e2-standard-2 · asia-east1 · Spot)"
+        self.assertIn(spot_key, sku_map)
+        self.assertAlmostEqual(sku_map[spot_key]["net"], round(100.0 * 0.0670 * 1.12 * 0.30, 2), places=2)
+
+        # Spot e2-micro 不享受 Always Free 抵扣
+        micro_key = "spot-micro (已删除 · e2-micro · us-central1 · Spot)"
+        self.assertIn(micro_key, sku_map)
+        self.assertEqual(sku_map[micro_key]["credits"], 0.0)
+        self.assertGreater(sku_map[micro_key]["net"], 0.0)
+
+        # Spot 实例外部 IPv4 应按 $0.0025/h（减去 1 小时免费）计费
+        net_skus = {s["sku"]: s for s in svc_map["Networking & IPv4 (公开价估算)"]["skus"]}
+        self.assertIn("外部 IPv4 (spot-box · 已删除 · STANDARD)", net_skus)
+        self.assertAlmostEqual(net_skus["外部 IPv4 (spot-box · 已删除 · STANDARD)"]["net"], round(99.0 * 0.0025, 2), places=2)
+
+        # 汇总与卡片指标清晰区分标准 vs Spot
+        self.assertIn("含 2 台 Spot", ce["usage_summary"])
+        metric_labels = {m["label"]: m["value"] for m in payload["categories"]["compute"]["metrics"]}
+        self.assertIn("标准实例估算", metric_labels)
+        self.assertIn("Spot 实例估算 (3折)", metric_labels)
+        self.assertTrue(metric_labels["Spot 实例估算 (3折)"].startswith("2 台"))
+
+    def test_gcp_monitor_queries_audit_only_when_deleted_vms_exist(self):
+        live_inv = {
+            "instances": [
+                {
+                    "id": "vm-1", "name": "n1", "region": "us-central1",
+                    "machine_type": "e2-micro", "status": "RUNNING",
+                    "is_spot": False, "has_ext_ip": False, "network_tier": "STANDARD",
+                }
+            ],
+            "disks": [],
+            "unused_static_ips": 0,
+        }
+        with (
+            patch.object(backend, "API_KEY", ""),
+            patch.object(backend, "BILLING_BQ_TABLE", ""),
+            patch.object(backend, "CACHE_TTL_SECONDS", 0),
+            patch.object(backend, "_query_compute_inventory", return_value=(live_inv, [])),
+            patch.object(backend, "_query_monitoring", return_value=({"gce_uptime_total": 10.0}, {"vm-1": 10.0}, {}, {}, [])),
+            patch.object(backend, "_query_deleted_vm_audit_configs") as m_audit,
+        ):
+            _, status, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
+            self.assertEqual(status, 200)
+            m_audit.assert_not_called()
+
+        with (
+            patch.object(backend, "API_KEY", ""),
+            patch.object(backend, "BILLING_BQ_TABLE", ""),
+            patch.object(backend, "CACHE_TTL_SECONDS", 0),
+            patch.object(backend, "_query_compute_inventory", return_value=(live_inv, [])),
+            patch.object(
+                backend,
+                "_query_monitoring",
+                return_value=(
+                    {"gce_uptime_total": 30.0},
+                    {"vm-1": 10.0, "del-9": 20.0},
+                    {},
+                    {"del-9": {"id": "del-9", "name": "old-spot", "zone": "us-central1-a", "region": "us-central1"}},
+                    [],
+                ),
+            ),
+            patch.object(backend, "_query_deleted_vm_audit_configs", return_value=(None, [])) as m_audit,
+        ):
+            _, status, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
+            self.assertEqual(status, 200)
+            m_audit.assert_called_once_with(["del-9"], ["old-spot"])
+
 
 if __name__ == "__main__":
     unittest.main()

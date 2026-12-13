@@ -48,6 +48,7 @@ _CLIENT_LOCK = threading.Lock()
 _BQ_CLIENT: Any = None
 _MON_CLIENT: Any = None
 _COMPUTE_SESSION: Any = None
+_LOGGING_SESSION: Any = None
 
 FREE_E2_REGIONS = {"us-west1", "us-central1", "us-east1"}
 
@@ -60,9 +61,33 @@ VM_HOURLY_USD = {
     "e2-standard-4": 0.1340,
     "e2-standard-8": 0.2680,
     "e2-highmem-2": 0.0904,
+    "e2-highmem-4": 0.1808,
+    "e2-highmem-8": 0.3616,
     "e2-highcpu-2": 0.0495,
+    "e2-highcpu-4": 0.0990,
+    "e2-highcpu-8": 0.1980,
     "n2-standard-2": 0.0971,
     "n2-standard-4": 0.1942,
+    "n2-standard-8": 0.3884,
+    "n2-highmem-2": 0.1310,
+    "n2-highmem-4": 0.2620,
+    "n2-highcpu-2": 0.0717,
+    "n2-highcpu-4": 0.1434,
+    "n2d-standard-2": 0.0845,
+    "n2d-standard-4": 0.1690,
+    "n2d-standard-8": 0.3380,
+    "t2d-standard-1": 0.0422,
+    "t2d-standard-2": 0.0845,
+    "t2d-standard-4": 0.1690,
+    "t2a-standard-1": 0.0385,
+    "t2a-standard-2": 0.0770,
+    "t2a-standard-4": 0.1540,
+    "c3-standard-4": 0.2088,
+    "c3-standard-8": 0.4176,
+    "c3d-standard-4": 0.1835,
+    "c3d-standard-8": 0.3670,
+    "n4-standard-2": 0.0947,
+    "n4-standard-4": 0.1894,
     "f1-micro": 0.0076,
     "g1-small": 0.0257,
 }
@@ -148,6 +173,18 @@ def _get_compute_session():
     return _COMPUTE_SESSION
 
 
+def _get_logging_session():
+    global _LOGGING_SESSION
+    if _LOGGING_SESSION is None:
+        with _CLIENT_LOCK:
+            if _LOGGING_SESSION is None:
+                import google.auth
+                from google.auth.transport.requests import AuthorizedSession
+                creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/logging.read"])
+                _LOGGING_SESSION = AuthorizedSession(creds)
+    return _LOGGING_SESSION
+
+
 def _month_progress(month: str, now: datetime | None = None) -> tuple[int, int, float, float, bool]:
     """返回 (days_in_month, days_elapsed, elapsed_hours, month_ratio, is_current_month)。"""
     cur_now = now or datetime.now(timezone.utc)
@@ -186,10 +223,11 @@ def _vm_hourly_price(machine_type: str, region: str, is_spot: bool) -> float:
     mt = (machine_type or "e2-micro").lower()
     base = VM_HOURLY_USD.get(mt)
     if base is None:
-        # 未知机型按 vCPU 数量粗估
+        # 未知机型按 vCPU 数量与系列（highmem/highcpu/standard）粗估
         m = re.search(r"-(\d+)$", mt)
         vcpus = int(m.group(1)) if m else 2
-        base = vcpus * 0.0335
+        per_vcpu = 0.052 if "highmem" in mt else (0.028 if "highcpu" in mt else 0.0335)
+        base = vcpus * per_vcpu
     price = base * _region_multiplier(region)
     return price * 0.30 if is_spot else price
 
@@ -343,7 +381,7 @@ def _query_compute_inventory() -> tuple[dict[str, Any] | None, list[str]]:
             region = "-".join(zone.split("-")[:-1]) if "-" in zone else zone
             mtype = (vm.get("machineType") or "").rsplit("/", 1)[-1]
             sched = vm.get("scheduling") or {}
-            is_spot = bool(sched.get("preemptible") or sched.get("provisioningModel") == "SPOT")
+            is_spot = bool(sched.get("preemptible") or str(sched.get("provisioningModel") or "").upper() == "SPOT")
 
             has_ext_ip = False
             net_tier = "PREMIUM"
@@ -388,6 +426,102 @@ def _query_compute_inventory() -> tuple[dict[str, Any] | None, list[str]]:
         "disks": disks,
         "unused_static_ips": unused_static_ips,
     }, warnings
+
+
+def _parse_audit_insert_entries(entries: list[dict[str, Any]]) -> dict[str, dict[Any, dict[str, Any]]]:
+    """解析 Cloud Logging Admin Activity 中 compute.instances.insert 记录（按新到旧，保留首条匹配）。"""
+    by_id: dict[str, dict[str, Any]] = {}
+    by_name_zone: dict[tuple[str, str], dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
+
+    for entry in entries or []:
+        proto = entry.get("protoPayload") or {}
+        req = proto.get("request") or {}
+        resp = proto.get("response") or {}
+        res_labels = (entry.get("resource") or {}).get("labels") or {}
+
+        mtype = str(req.get("machineType") or "").rsplit("/", 1)[-1]
+        if not mtype:
+            continue
+
+        name = str(req.get("name") or "")
+        inst_id = str(res_labels.get("instance_id") or resp.get("targetId") or "")
+        zone = str(res_labels.get("zone") or (req.get("zone") or "").rsplit("/", 1)[-1] or "")
+        region = "-".join(zone.split("-")[:-1]) if "-" in zone else zone
+
+        sched = req.get("scheduling") or {}
+        is_spot = bool(sched.get("preemptible") or str(sched.get("provisioningModel") or "").upper() == "SPOT")
+
+        has_ext_ip = False
+        net_tier = "PREMIUM"
+        for nic in req.get("networkInterfaces") or []:
+            for ac in nic.get("accessConfigs") or []:
+                has_ext_ip = True
+                net_tier = str(ac.get("networkTier") or "PREMIUM").upper()
+
+        cfg = {
+            "machine_type": mtype,
+            "is_spot": is_spot,
+            "has_ext_ip": has_ext_ip,
+            "network_tier": net_tier,
+            "region": region,
+        }
+        if inst_id and inst_id not in by_id:
+            by_id[inst_id] = cfg
+        if name and zone and (name, zone) not in by_name_zone:
+            by_name_zone[(name, zone)] = cfg
+        if name and name not in by_name:
+            by_name[name] = cfg
+
+    return {"by_id": by_id, "by_name_zone": by_name_zone, "by_name": by_name}
+
+
+def _query_deleted_vm_audit_configs(
+    missing_ids: list[str],
+    missing_names: list[str],
+) -> tuple[dict[str, dict[Any, dict[str, Any]]] | None, list[str]]:
+    """从 Cloud Logging Admin Activity 审计日志还原已删除 VM 的真实机型、Spot 属性与外部 IPv4 配置。"""
+    if not GCP_PROJECT_ID or (not missing_ids and not missing_names):
+        return None, []
+
+    try:
+        session = _get_logging_session()
+    except Exception as exc:
+        logging.warning("Logging session init failed: %s", exc)
+        return None, []
+
+    clean_ids = [s for s in (re.sub(r"[^A-Za-z0-9_\-.]", "", x) for x in missing_ids) if s]
+    clean_names = [s for s in (re.sub(r"[^A-Za-z0-9_\-.]", "", x) for x in missing_names) if s]
+    if not clean_ids and not clean_names:
+        return None, []
+
+    filters = [
+        f'logName="projects/{GCP_PROJECT_ID}/logs/cloudaudit.googleapis.com%2Factivity"',
+        'protoPayload.methodName=~"compute\\.instances\\.insert$"',
+    ]
+    targets = [f'resource.labels.instance_id="{i}"' for i in clean_ids] + [
+        f'protoPayload.request.name="{n}"' for n in clean_names
+    ]
+    if 0 < len(targets) <= 20:
+        filters.append("(" + " OR ".join(targets) + ")")
+
+    body = {
+        "resourceNames": [f"projects/{GCP_PROJECT_ID}"],
+        "filter": " AND ".join(filters),
+        "orderBy": "timestamp desc",
+        "pageSize": 200,
+    }
+    try:
+        r = session.post("https://logging.googleapis.com/v2/entries:list", json=body, timeout=10)
+        if r.status_code == 403:
+            return None, ["服务账号未授予 roles/logging.viewer，已删除实例无法从审计日志还原 Spot 折扣与精确机型，已按监控核心数估算。"]
+        r.raise_for_status()
+        entries = r.json().get("entries") or []
+    except Exception as exc:
+        logging.warning("Audit log query failed: %s", exc)
+        return None, []
+
+    return _parse_audit_insert_entries(entries), []
 
 
 def _process_bigquery_rows(
@@ -746,6 +880,7 @@ def _build_monitoring_estimate(
     inventory: dict[str, Any] | None,
     warnings: list[str],
     vm_meta_by_id: dict[str, dict[str, Any]] | None = None,
+    deleted_vm_audit: dict[str, dict[Any, dict[str, Any]]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """结合真实 Compute 资源配置（机型/区域/Spot/磁盘/外部IPv4/网络层级）+ 公开单价 + Cloud Monitoring 实时用量估算费用。"""
@@ -767,6 +902,11 @@ def _build_monitoring_estimate(
     premium_vm_count = 0
     vm_tier_by_key: dict[str, str] = {}
     deleted_vm_count = 0
+    deleted_audit_matched = 0
+    std_vm_count = 0
+    spot_vm_count = 0
+    std_vm_gross = 0.0
+    spot_vm_gross = 0.0
 
     local_warnings = list(warnings)
     if not is_current_month and inventory and days_elapsed > 0:
@@ -806,6 +946,12 @@ def _build_monitoring_estimate(
                 c = round(-covered_h * rate, 2)
             vm_gross += g
             vm_cred += c
+            if vm["is_spot"]:
+                spot_vm_count += 1
+                spot_vm_gross += g
+            else:
+                std_vm_count += 1
+                std_vm_gross += g
             tag = "Spot" if vm["is_spot"] else "标准"
             compute_skus.append({
                 "sku": f"{vm['name']} ({vm['machine_type']} · {vm['region']} · {tag})",
@@ -830,6 +976,10 @@ def _build_monitoring_estimate(
                 })
 
         # 补充本月内已删除但仍有 Cloud Monitoring 运行时长记录的实例
+        audit_by_id = (deleted_vm_audit or {}).get("by_id") or {}
+        audit_by_nz = (deleted_vm_audit or {}).get("by_name_zone") or {}
+        audit_by_name = (deleted_vm_audit or {}).get("by_name") or {}
+
         for vm_key, hrs in vm_uptime_by_id.items():
             if hrs <= 0 or vm_key in matched_uptime_keys or vm_key in seen_vm_ids:
                 continue
@@ -837,30 +987,82 @@ def _build_monitoring_estimate(
             if meta.get("id") and meta["id"] in seen_vm_ids:
                 continue
             name = meta.get("name") or vm_key
+            zone = meta.get("zone") or ""
             region = meta.get("region") or ""
-            mtype, is_inferred = _infer_machine_type(meta)
-            rate = _vm_hourly_price(mtype, region, is_spot=False)
+
+            audit_cfg = (
+                audit_by_id.get(vm_key)
+                or (audit_by_id.get(meta["id"]) if meta.get("id") else None)
+                or (audit_by_nz.get((name, zone)) if name and zone else None)
+                or (audit_by_name.get(name) if name else None)
+            )
+            if audit_cfg:
+                mtype = audit_cfg["machine_type"]
+                is_inferred = False
+                is_spot = bool(audit_cfg.get("is_spot"))
+                region = region or audit_cfg.get("region") or ""
+                deleted_audit_matched += 1
+                net_tier = str(audit_cfg.get("network_tier") or "PREMIUM").upper()
+                vm_tier_by_key[vm_key] = net_tier
+                if audit_cfg.get("has_ext_ip"):
+                    if net_tier == "STANDARD":
+                        standard_vm_count += 1
+                    else:
+                        premium_vm_count += 1
+                    ip_rate = 0.0025 if is_spot else 0.005
+                    billable_ip_h = max(0.0, hrs - 1.0)
+                    ig = round(billable_ip_h * ip_rate, 2)
+                    ip_gross += ig
+                    network_skus.append({
+                        "sku": f"外部 IPv4 ({name} · 已删除 · {net_tier})",
+                        "usage": round(hrs, 1), "unit": "小时",
+                        "gross": ig, "credits": 0.0, "net": ig,
+                    })
+            else:
+                mtype, is_inferred = _infer_machine_type(meta)
+                is_spot = False
+
+            rate = _vm_hourly_price(mtype, region, is_spot)
             g = round(hrs * rate, 2)
             c = 0.0
-            if mtype.lower() == "e2-micro" and region in FREE_E2_REGIONS:
+            if mtype.lower() == "e2-micro" and not is_spot and region in FREE_E2_REGIONS:
                 e2_free_eligible_hours += hrs
                 covered_h = min(hrs, free_e2_budget_h)
                 free_e2_budget_h -= covered_h
                 c = round(-covered_h * rate, 2)
             vm_gross += g
             vm_cred += c
+            if is_spot:
+                spot_vm_count += 1
+                spot_vm_gross += g
+            else:
+                std_vm_count += 1
+                std_vm_gross += g
             deleted_vm_count += 1
-            mtype_label = f"约 {mtype}" if is_inferred else mtype
+            if audit_cfg:
+                sku_desc = f"{name} (已删除 · {mtype} · {region or '未知区域'} · {'Spot' if is_spot else '标准'})"
+            else:
+                mtype_label = f"约 {mtype}" if is_inferred else mtype
+                sku_desc = f"{name} (已删除 · {mtype_label} · {region or '未知区域'})"
             compute_skus.append({
-                "sku": f"{name} (已删除 · {mtype_label} · {region or '未知区域'})",
+                "sku": sku_desc,
                 "usage": round(hrs, 1), "unit": "小时",
                 "gross": g, "credits": c, "net": round(max(0.0, g + c), 2),
             })
 
         if deleted_vm_count > 0:
-            local_warnings.append(
-                f"检测到本月有 {deleted_vm_count} 台已删除实例的监控运行时长，已按监控保留核心数推算机型并计入费用（已删除磁盘与外网 IP 需等 BigQuery 账单同步后补齐）。"
-            )
+            if deleted_audit_matched == deleted_vm_count:
+                local_warnings.append(
+                    f"检测到本月有 {deleted_vm_count} 台已删除实例，已通过 Cloud Logging 审计日志还原真实机型、Spot 折扣与外网 IPv4 费用（已删除磁盘需等 BigQuery 账单同步后补齐）。"
+                )
+            elif deleted_audit_matched > 0:
+                local_warnings.append(
+                    f"检测到本月有 {deleted_vm_count} 台已删除实例（其中 {deleted_audit_matched} 台已通过审计日志还原机型/Spot，其余按监控保留核心数推算；已删除磁盘需等 BigQuery 同步）。"
+                )
+            else:
+                local_warnings.append(
+                    f"检测到本月有 {deleted_vm_count} 台已删除实例的监控运行时长，已按监控保留核心数推算机型并计入费用（已删除磁盘与外网 IP 需等 BigQuery 账单同步后补齐）。"
+                )
 
         # 闲置静态 IP（$0.01/h）
         if inventory["unused_static_ips"] > 0 and elapsed_hours > 0:
@@ -1003,16 +1205,37 @@ def _build_monitoring_estimate(
     total_cred = round(vm_cred + net_cred + total_storage_cred + cr_cred + log_cred, 2)
     total_net = round(max(0.0, total_gross + total_cred), 2)
 
+    if inventory:
+        if deleted_vm_count > 0:
+            compute_summary = f"{len(inventory['instances'])} 台存活 · {deleted_vm_count} 台已删除"
+        else:
+            compute_summary = f"{len(inventory['instances'])} 台实例"
+        if spot_vm_count > 0:
+            compute_summary += f" · 含 {spot_vm_count} 台 Spot"
+    else:
+        compute_summary = f"累计 {mon_u.get('gce_uptime_total', 0):.1f} 小时"
+
+    compute_metrics = [
+        {"label": "e2-micro 免费区时长", "value": f"{e2_free_eligible_hours:.1f} / 744 小时"},
+        {
+            "label": "实例总数",
+            "value": (
+                f"{len(inventory['instances'])} 台存活 / {deleted_vm_count} 台已删"
+                if inventory and deleted_vm_count > 0
+                else (f"{len(inventory['instances'])} 台" if inventory else "需 compute.viewer")
+            ),
+        },
+    ]
+    if spot_vm_count > 0:
+        compute_metrics.append({"label": "标准实例估算", "value": f"{std_vm_count} 台 · ${std_vm_gross:.2f}"})
+        compute_metrics.append({"label": "Spot 实例估算 (3折)", "value": f"{spot_vm_count} 台 · ${spot_vm_gross:.2f}"})
+
     services = [
         {
             "service": "Compute Engine (公开价估算)",
             "category": "compute",
             "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
-            "usage_summary": (
-                f"{len(inventory['instances'])} 台存活 · {deleted_vm_count} 台已删除"
-                if inventory and deleted_vm_count > 0
-                else (f"{len(inventory['instances'])} 台实例" if inventory else f"累计 {mon_u.get('gce_uptime_total', 0):.1f} 小时")
-            ),
+            "usage_summary": compute_summary,
             "skus": compute_skus,
         },
         {
@@ -1116,17 +1339,7 @@ def _build_monitoring_estimate(
             },
             "compute": {
                 "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
-                "metrics": [
-                    {"label": "e2-micro 免费区时长", "value": f"{e2_free_eligible_hours:.1f} / 744 小时"},
-                    {
-                        "label": "实例总数",
-                        "value": (
-                            f"{len(inventory['instances'])} 台存活 / {deleted_vm_count} 台已删"
-                            if inventory and deleted_vm_count > 0
-                            else (f"{len(inventory['instances'])} 台" if inventory else "需 compute.viewer")
-                        ),
-                    },
-                ],
+                "metrics": compute_metrics,
             },
         },
         "free_tier": free_tier,
@@ -1242,8 +1455,37 @@ def gcp_monitor(request):
             "free_tier": free_tier,
         }
     else:
+        deleted_vm_audit = None
+        if inventory is not None and vm_uptime_by_id:
+            live_ids = {vm["id"] for vm in inventory["instances"] if vm.get("id")}
+            live_names = {vm["name"] for vm in inventory["instances"] if vm.get("name")}
+            missing_ids: list[str] = []
+            missing_names: list[str] = []
+            for vm_key, hrs in vm_uptime_by_id.items():
+                if hrs <= 0 or vm_key in live_ids or vm_key in live_names:
+                    continue
+                meta = vm_meta_by_id.get(vm_key, {})
+                mid = str(meta.get("id") or (vm_key if vm_key.isdigit() else ""))
+                mname = str(meta.get("name") or ("" if vm_key.isdigit() else vm_key))
+                if mid and mid in live_ids:
+                    continue
+                if mid:
+                    missing_ids.append(mid)
+                if mname:
+                    missing_names.append(mname)
+            if missing_ids or missing_names:
+                deleted_vm_audit, audit_warn = _query_deleted_vm_audit_configs(missing_ids, missing_names)
+                warnings.extend(audit_warn)
+
         payload = _build_monitoring_estimate(
-            month, mon_usage, vm_uptime_by_id, vm_egress_by_id, inventory, warnings, vm_meta_by_id=vm_meta_by_id
+            month,
+            mon_usage,
+            vm_uptime_by_id,
+            vm_egress_by_id,
+            inventory,
+            warnings,
+            vm_meta_by_id=vm_meta_by_id,
+            deleted_vm_audit=deleted_vm_audit,
         )
 
     _cache_set(month, payload, CACHE_TTL_SECONDS)
