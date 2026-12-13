@@ -486,7 +486,7 @@ class BackendTests(unittest.TestCase):
         self.assertIn("roles/artifactregistry.reader", ft_fb["artifact_registry"]["note"])
 
     def test_cloud_run_and_artifact_registry_403_warnings(self):
-        fake_resp = SimpleNamespace(status_code=403)
+        fake_resp = SimpleNamespace(status_code=403, ok=False, json=lambda: {})
         fake_session = SimpleNamespace(get=lambda *a, **kw: fake_resp)
         with (
             patch.object(backend, "GCP_PROJECT_ID", "demo-proj"),
@@ -499,6 +499,70 @@ class BackendTests(unittest.TestCase):
             ar_res, ar_warn = backend._query_artifact_registry_storage()
             self.assertIsNone(ar_res)
             self.assertTrue(any("roles/artifactregistry.reader" in w and "后重试" in w for w in ar_warn))
+
+    def test_service_disabled_and_non_403_http_error_messages(self):
+        disabled_resp = SimpleNamespace(
+            status_code=403,
+            ok=False,
+            json=lambda: {"error": {"status": "PERMISSION_DENIED", "details": [{"reason": "SERVICE_DISABLED"}]}},
+        )
+        err500_resp = SimpleNamespace(
+            status_code=500,
+            ok=False,
+            json=lambda: {"error": {"status": "INTERNAL", "message": "backend error"}},
+        )
+        with patch.object(backend, "GCP_PROJECT_ID", "demo-proj"):
+            with patch.object(backend, "_get_cloud_ro_session", return_value=SimpleNamespace(get=lambda *a, **kw: disabled_resp)):
+                cr_res, cr_warn = backend._query_cloud_run_specs()
+                self.assertIsNone(cr_res)
+                self.assertTrue(any("未启用 Cloud Run Admin API" in w for w in cr_warn))
+
+                ar_res, ar_warn = backend._query_artifact_registry_storage()
+                self.assertIsNone(ar_res)
+                self.assertTrue(any("未启用 Artifact Registry API" in w for w in ar_warn))
+
+            with patch.object(backend, "_get_cloud_ro_session", return_value=SimpleNamespace(get=lambda *a, **kw: err500_resp)):
+                ar_res, ar_warn = backend._query_artifact_registry_storage()
+                self.assertIsNone(ar_res)
+                self.assertTrue(any("HTTP 500" in w and "INTERNAL" in w for w in ar_warn))
+
+    def test_artifact_registry_wildcard_400_falls_back_to_locations(self):
+        def fake_get(url, params=None, timeout=10):
+            if url.endswith("/locations/-/repositories"):
+                return SimpleNamespace(
+                    status_code=400,
+                    ok=False,
+                    json=lambda: {"error": {"status": "INVALID_ARGUMENT", "message": "wildcard not supported"}},
+                )
+            if url.endswith("/locations"):
+                return SimpleNamespace(
+                    status_code=200,
+                    ok=True,
+                    json=lambda: {"locations": [{"locationId": "us-central1"}, {"locationId": "asia-east1"}]},
+                )
+            if url.endswith("/locations/us-central1/repositories"):
+                return SimpleNamespace(
+                    status_code=200,
+                    ok=True,
+                    json=lambda: {"repositories": [{"sizeBytes": str(1024**3)}]},
+                )
+            if url.endswith("/locations/asia-east1/repositories"):
+                return SimpleNamespace(
+                    status_code=200,
+                    ok=True,
+                    json=lambda: {"repositories": [{"sizeBytes": str(512 * 1024**2)}]},
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with (
+            patch.object(backend, "GCP_PROJECT_ID", "demo-proj"),
+            patch.object(backend, "_get_cloud_ro_session", return_value=SimpleNamespace(get=fake_get)),
+        ):
+            ar_res, ar_warn = backend._query_artifact_registry_storage()
+            self.assertEqual(ar_warn, [])
+            self.assertIsNotNone(ar_res)
+            self.assertAlmostEqual(ar_res["storage_gib"], 1.5, places=3)
+            self.assertEqual(ar_res["repo_count"], 2)
 
 
 if __name__ == "__main__":

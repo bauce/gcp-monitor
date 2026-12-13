@@ -193,9 +193,29 @@ def _get_cloud_ro_session():
             if _CLOUD_RO_SESSION is None:
                 import google.auth
                 from google.auth.transport.requests import AuthorizedSession
-                creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform.read-only"])
+                # Cloud Run Admin API v2 对只读接口也要求 cloud-platform scope，实际只读权限由 IAM 角色控制
+                creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
                 _CLOUD_RO_SESSION = AuthorizedSession(creds)
     return _CLOUD_RO_SESSION
+
+
+def _extract_gcp_error(resp: Any) -> tuple[str, str]:
+    """从 GCP REST 错误响应中提取 reason/status 与简短描述。"""
+    try:
+        err = (resp.json() or {}).get("error") or {}
+    except Exception:
+        return "", ""
+    if not isinstance(err, dict):
+        return "", ""
+    reason = ""
+    for detail in err.get("details") or []:
+        if isinstance(detail, dict) and detail.get("reason"):
+            reason = str(detail["reason"])
+            break
+    if not reason and err.get("status"):
+        reason = str(err["status"])
+    msg = str(err.get("message") or "").strip()[:120]
+    return reason, msg
 
 
 def _parse_k8s_cpu(raw: str | None) -> float:
@@ -613,8 +633,15 @@ def _query_cloud_run_specs() -> tuple[dict[str, Any] | None, list[str]]:
             params = {"pageToken": page_token} if page_token else None
             r = session.get(url, params=params, timeout=10)
             if r.status_code == 403:
+                reason, msg = _extract_gcp_error(r)
+                logging.warning("Cloud Run specs 403 (%s): %s", reason, msg)
+                if reason == "SERVICE_DISABLED":
+                    return None, ["项目未启用 Cloud Run Admin API (run.googleapis.com)，无法读取精确 vCPU/内存规格。"]
                 return None, ["缺少 Cloud Run 只读权限，无法自动读取各服务精确 vCPU/内存规格（当前按默认 1 vCPU / 0.5 GiB 估算），请为服务账号授权 roles/run.viewer 后重试。"]
-            r.raise_for_status()
+            if not getattr(r, "ok", 200 <= r.status_code < 300):
+                reason, msg = _extract_gcp_error(r)
+                logging.warning("Cloud Run specs HTTP %s (%s): %s", r.status_code, reason, msg)
+                return None, [f"读取 Cloud Run 服务规格失败: HTTP {r.status_code} ({reason or 'ERROR'})"]
             data = r.json()
             for svc_obj in data.get("services") or []:
                 full_name = str(svc_obj.get("name") or "")
@@ -654,7 +681,7 @@ def _query_cloud_run_specs() -> tuple[dict[str, Any] | None, list[str]]:
 
 
 def _query_artifact_registry_storage() -> tuple[dict[str, Any] | None, list[str]]:
-    """通过 Artifact Registry API 读取项目下所有镜像/包仓库的存储大小。"""
+    """通过 Artifact Registry API 读取项目下所有镜像/包仓库的存储大小（支持位置通配符失败后按区域回退）。"""
     if not GCP_PROJECT_ID:
         return None, []
 
@@ -664,33 +691,87 @@ def _query_artifact_registry_storage() -> tuple[dict[str, Any] | None, list[str]
         logging.warning("Artifact Registry auth failed: %s", exc)
         return None, [f"Artifact Registry 鉴权失败: {type(exc).__name__}"]
 
-    url = f"https://artifactregistry.googleapis.com/v1/projects/{GCP_PROJECT_ID}/locations/-/repositories"
-    total_bytes = 0
-    repo_count = 0
-    page_token: str | None = None
-
-    try:
+    def _list_repos_in_location(loc: str) -> tuple[int, int, str | None, str | None]:
+        """返回 (total_bytes, repo_count, error_kind, error_msg)。error_kind 为 None 表示成功。"""
+        url = f"https://artifactregistry.googleapis.com/v1/projects/{GCP_PROJECT_ID}/locations/{loc}/repositories"
+        loc_bytes = 0
+        loc_count = 0
+        page_token: str | None = None
         for _ in range(10):
             params = {"pageToken": page_token} if page_token else None
             r = session.get(url, params=params, timeout=10)
             if r.status_code == 403:
-                return None, ["缺少 Artifact Registry 只读权限，无法实时读取镜像仓库存储大小，请为服务账号授权 roles/artifactregistry.reader 后重试。"]
-            r.raise_for_status()
+                reason, msg = _extract_gcp_error(r)
+                logging.warning("Artifact Registry 403 (%s) at %s: %s", reason, loc, msg)
+                if reason == "SERVICE_DISABLED":
+                    return 0, 0, "disabled", "项目未启用 Artifact Registry API (artifactregistry.googleapis.com)，无法读取镜像仓库存储。"
+                return 0, 0, "forbidden", "缺少 Artifact Registry 只读权限，无法实时读取镜像仓库存储大小，请为服务账号授权 roles/artifactregistry.reader 后重试。"
+            if r.status_code in (400, 404):
+                reason, msg = _extract_gcp_error(r)
+                logging.warning("Artifact Registry %s (%s) at %s: %s", r.status_code, reason, loc, msg)
+                return 0, 0, f"http_{r.status_code}", f"HTTP {r.status_code} ({reason or 'INVALID'})"
+            if not getattr(r, "ok", 200 <= r.status_code < 300):
+                reason, msg = _extract_gcp_error(r)
+                logging.warning("Artifact Registry HTTP %s (%s) at %s: %s", r.status_code, reason, loc, msg)
+                return 0, 0, "http_err", f"读取 Artifact Registry 存储失败: HTTP {r.status_code} ({reason or 'ERROR'})"
             data = r.json()
             for repo in data.get("repositories") or []:
-                total_bytes += int(repo.get("sizeBytes") or 0)
-                repo_count += 1
+                loc_bytes += int(repo.get("sizeBytes") or 0)
+                loc_count += 1
             page_token = data.get("nextPageToken")
             if not page_token:
                 break
+        return loc_bytes, loc_count, None, None
+
+    try:
+        total_bytes, repo_count, err_kind, err_msg = _list_repos_in_location("-")
+        if err_kind is None:
+            return {"storage_gib": round(total_bytes / (1024**3), 3), "repo_count": repo_count}, []
+        if err_kind in ("disabled", "forbidden", "http_err"):
+            return None, [err_msg] if err_msg else []
+
+        # locations/- 返回 400/404 时，先列举可用 locations 再并发汇总各区域仓库
+        loc_url = f"https://artifactregistry.googleapis.com/v1/projects/{GCP_PROJECT_ID}/locations"
+        loc_ids: list[str] = []
+        loc_token: str | None = None
+        for _ in range(5):
+            params = {"pageToken": loc_token} if loc_token else None
+            lr = session.get(loc_url, params=params, timeout=10)
+            if lr.status_code == 403:
+                reason, msg = _extract_gcp_error(lr)
+                logging.warning("Artifact Registry locations 403 (%s): %s", reason, msg)
+                if reason == "SERVICE_DISABLED":
+                    return None, ["项目未启用 Artifact Registry API (artifactregistry.googleapis.com)，无法读取镜像仓库存储。"]
+                return None, ["缺少 Artifact Registry 只读权限，无法实时读取镜像仓库存储大小，请为服务账号授权 roles/artifactregistry.reader 后重试。"]
+            if not getattr(lr, "ok", 200 <= lr.status_code < 300):
+                reason, msg = _extract_gcp_error(lr)
+                logging.warning("Artifact Registry locations HTTP %s (%s): %s", lr.status_code, reason, msg)
+                return None, [f"读取 Artifact Registry 存储失败: HTTP {lr.status_code} ({reason or 'ERROR'})"]
+            ldata = lr.json()
+            for loc_obj in ldata.get("locations") or []:
+                lid = str(loc_obj.get("locationId") or str(loc_obj.get("name") or "").rsplit("/", 1)[-1])
+                if lid:
+                    loc_ids.append(lid)
+            loc_token = ldata.get("nextPageToken")
+            if not loc_token:
+                break
+
+        if not loc_ids:
+            return {"storage_gib": 0.0, "repo_count": 0}, []
+
+        agg_bytes = 0
+        agg_count = 0
+        with ThreadPoolExecutor(max_workers=min(10, len(loc_ids))) as pool:
+            for b, cnt, k, m in pool.map(_list_repos_in_location, loc_ids):
+                if k in ("disabled", "forbidden"):
+                    return None, [m] if m else []
+                if k is None:
+                    agg_bytes += b
+                    agg_count += cnt
+        return {"storage_gib": round(agg_bytes / (1024**3), 3), "repo_count": agg_count}, []
     except Exception as exc:
         logging.warning("Artifact Registry query failed: %s", exc)
         return None, [f"读取 Artifact Registry 存储失败: {type(exc).__name__}"]
-
-    return {
-        "storage_gib": round(total_bytes / (1024**3), 3),
-        "repo_count": repo_count,
-    }, []
 
 
 def _process_bigquery_rows(
