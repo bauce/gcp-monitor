@@ -839,11 +839,12 @@ def _process_bigquery_rows(
         key = (r.svc, r.sku)
         item = sku_map.setdefault(
             key,
-            {"svc": r.svc, "sku": r.sku, "unit": r.unit or "", "amt": 0.0, "gross": 0.0, "cred": 0.0},
+            {"svc": r.svc, "sku": r.sku, "unit": r.unit or "", "amt": 0.0, "gross": 0.0, "cred": 0.0, "c_free": 0.0},
         )
         item["amt"] += float(r.amt or 0.0)
         item["gross"] += g
         item["cred"] += c
+        item["c_free"] += cf
 
     daily_trend = []
     for d, v in sorted(daily_map.items()):
@@ -921,8 +922,16 @@ def _process_bigquery_rows(
         elif "compute engine" in sl:
             if "storage pd capacity" in kl and not any(x in kl for x in ("ssd", "balanced", "extreme", "hyperdisk")):
                 ft_usage["gce_pd"] += u_amt
-            elif "e2" in kl and "micro" in kl and "core" in kl and "preemptible" not in kl and "spot" not in kl:
-                ft_usage["gce_e2_micro"] += u_amt
+            elif "preemptible" not in kl and "spot" not in kl:
+                if "micro" in kl and ("core" in kl or "instance" in kl):
+                    hrs = u_amt / 3600.0 if ul in ("s", "sec", "second", "seconds") else u_amt
+                    ft_usage["gce_e2_micro"] += hrs
+                elif "e2 instance core" in kl and item["c_free"] < 0 and g > 0:
+                    # GCP 账单中 e2-micro 的核心 SKU 通常为 "E2 Instance Core running in Americas"（vCPU-小时，0.25 vCPU/实例）
+                    # 按 FREE_TIER 抵扣占比反推免费 e2-micro 实例小时数，避免混入同区域付费 E2 实例
+                    hrs = u_amt / 3600.0 if ul in ("s", "sec", "second", "seconds") else u_amt
+                    free_ratio = min(1.0, abs(item["c_free"]) / g)
+                    ft_usage["gce_e2_micro"] += (hrs * free_ratio) / 0.25
         elif "standard tier" in kl and ("egress" in kl or "data transfer out" in kl):
             ft_usage["network_egress_na"] += u_amt / (1024**3) if ul in ("byte", "bytes") else u_amt
         elif "artifact registry" in sl and "storage" in kl:
@@ -1910,6 +1919,20 @@ def gcp_monitor(request):
             mon_usage["cloud_run_mem"] = cr_mem_s
         if artifact_registry is not None and artifact_registry["storage_gib"] > 0:
             mon_usage["artifact_registry"] = artifact_registry["storage_gib"]
+        if bq_data.get("ft_usage", {}).get("gce_e2_micro", 0) <= 0 and vm_uptime_by_id:
+            e2_mon_hours = 0.0
+            for vm_key, hrs in vm_uptime_by_id.items():
+                if hrs <= 0:
+                    continue
+                meta = vm_meta_by_id.get(vm_key, {})
+                region = str(meta.get("region") or "")
+                if region and region not in FREE_E2_REGIONS:
+                    continue
+                mtype, _ = _infer_machine_type(meta)
+                if mtype.lower() == "e2-micro":
+                    e2_mon_hours += hrs
+            if e2_mon_hours > 0:
+                mon_usage["gce_e2_micro"] = round(e2_mon_hours, 2)
 
         extra_ft_notes: dict[str, str] = {}
         if not cr_specs_exact:

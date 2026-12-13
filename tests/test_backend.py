@@ -639,6 +639,58 @@ class BackendTests(unittest.TestCase):
         self.assertAlmostEqual(day["details"][0]["net"], 1.00, places=2)
         self.assertEqual(day["details"][1]["sku"], "External IP Charge")
 
+    def test_bigquery_e2_micro_from_e2_instance_core_free_tier_and_mon_fallback(self):
+        now = datetime(2026, 12, 13, 8, 0, tzinfo=timezone.utc)
+        # 1) 真实 GCP 账单：同区域混有 e2-micro (200h -> 50 vCPU-h, $1.09 全免) 与 e2-standard-2 (100h -> 200 vCPU-h, $4.36 实付)
+        rows = [
+            SimpleNamespace(
+                d="2026-12-10", cur="USD", svc="Compute Engine",
+                sku="E2 Instance Core running in Americas", unit="hour",
+                amt=250.0, gross=5.45, cred=-1.09, c_free=-1.09, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2026-12-11", cur="USD", svc="Compute Engine",
+                sku="Micro Instance with burstable CPU running in Americas", unit="hour",
+                amt=40.0, gross=0.34, cred=-0.34, c_free=-0.34, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+        ]
+        res = backend._process_bigquery_rows(rows, "2026-12", now=now)
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res["ft_usage"]["gce_e2_micro"], 240.0, places=2)
+
+        # 2) BigQuery 尚未同步 e2-micro 免费抵扣行时，合并模式应回退用 Monitoring 的免费区 e2-micro 运行时长
+        fake_bq = {
+            "currency": "USD",
+            "summary": {"gross_cost": 1.0, "credits_total": 0.0, "net_cost": 1.0, "credits_breakdown": {}, "days_elapsed": 13, "days_in_month": 31, "projected_net": 2.38},
+            "daily_trend": [],
+            "services": [],
+            "categories": {},
+            "ft_usage": {},
+        }
+        mon_res = _empty_mon_res(
+            usage={"gce_uptime_total": 180.0},
+            vm_uptime_by_id={"vm-free": 120.5, "vm-paid": 59.5},
+            vm_meta_by_id={
+                "vm-free": {"id": "vm-free", "name": "free-box", "region": "us-central1", "machine_type": "e2-micro"},
+                "vm-paid": {"id": "vm-paid", "name": "asia-box", "region": "asia-east1", "machine_type": "e2-micro"},
+            },
+        )
+        with (
+            patch.object(backend, "API_KEY", ""),
+            patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
+            patch.object(backend, "CACHE_TTL_SECONDS", 0),
+            patch.object(backend, "_query_bigquery", return_value=fake_bq),
+            patch.object(backend, "_query_monitoring", return_value=mon_res),
+            patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
+            patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
+            patch.object(backend, "_query_compute_inventory") as m_inv,
+        ):
+            body, status, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
+            self.assertEqual(status, 200)
+            m_inv.assert_not_called()
+            ft_map = {x["key"]: x for x in json.loads(body)["free_tier"]}
+            self.assertEqual(ft_map["gce_e2_micro"]["used"], 120.5)
+
 
 if __name__ == "__main__":
     unittest.main()
