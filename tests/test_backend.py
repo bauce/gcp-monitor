@@ -29,6 +29,20 @@ class FakeRequest:
         self.args = args or {}
 
 
+def _empty_mon_res(**overrides):
+    base = {
+        "usage": {},
+        "vm_uptime_by_id": {},
+        "vm_egress_by_id": {},
+        "vm_meta_by_id": {},
+        "cr_time_by_svc": {},
+        "api_usage": {"total_requests": 0, "total_errors": 0, "services": []},
+        "warnings": [],
+    }
+    base.update(overrides)
+    return base
+
+
 class BackendTests(unittest.TestCase):
     def setUp(self):
         with backend._CACHE_LOCK:
@@ -174,7 +188,9 @@ class BackendTests(unittest.TestCase):
             patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
             patch.object(backend, "CACHE_TTL_SECONDS", 600),
             patch.object(backend, "_query_bigquery", return_value=fake_bq) as m_bq,
-            patch.object(backend, "_query_monitoring", return_value=({}, {}, {}, {}, [])) as m_mon,
+            patch.object(backend, "_query_monitoring", return_value=_empty_mon_res()) as m_mon,
+            patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
+            patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
             patch.object(backend, "_query_compute_inventory") as m_inv,
         ):
             body1, status1, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
@@ -360,7 +376,13 @@ class BackendTests(unittest.TestCase):
             patch.object(backend, "BILLING_BQ_TABLE", ""),
             patch.object(backend, "CACHE_TTL_SECONDS", 0),
             patch.object(backend, "_query_compute_inventory", return_value=(live_inv, [])),
-            patch.object(backend, "_query_monitoring", return_value=({"gce_uptime_total": 10.0}, {"vm-1": 10.0}, {}, {}, [])),
+            patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
+            patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
+            patch.object(
+                backend,
+                "_query_monitoring",
+                return_value=_empty_mon_res(usage={"gce_uptime_total": 10.0}, vm_uptime_by_id={"vm-1": 10.0}),
+            ),
             patch.object(backend, "_query_deleted_vm_audit_configs") as m_audit,
         ):
             _, status, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
@@ -372,15 +394,15 @@ class BackendTests(unittest.TestCase):
             patch.object(backend, "BILLING_BQ_TABLE", ""),
             patch.object(backend, "CACHE_TTL_SECONDS", 0),
             patch.object(backend, "_query_compute_inventory", return_value=(live_inv, [])),
+            patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
+            patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
             patch.object(
                 backend,
                 "_query_monitoring",
-                return_value=(
-                    {"gce_uptime_total": 30.0},
-                    {"vm-1": 10.0, "del-9": 20.0},
-                    {},
-                    {"del-9": {"id": "del-9", "name": "old-spot", "zone": "us-central1-a", "region": "us-central1"}},
-                    [],
+                return_value=_empty_mon_res(
+                    usage={"gce_uptime_total": 30.0},
+                    vm_uptime_by_id={"vm-1": 10.0, "del-9": 20.0},
+                    vm_meta_by_id={"del-9": {"id": "del-9", "name": "old-spot", "zone": "us-central1-a", "region": "us-central1"}},
                 ),
             ),
             patch.object(backend, "_query_deleted_vm_audit_configs", return_value=(None, [])) as m_audit,
@@ -388,6 +410,95 @@ class BackendTests(unittest.TestCase):
             _, status, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
             self.assertEqual(status, 200)
             m_audit.assert_called_once_with(["del-9"], ["old-spot"])
+
+    def test_k8s_parsers_and_gcs_method_classifier(self):
+        self.assertAlmostEqual(backend._parse_k8s_cpu("1000m"), 1.0)
+        self.assertAlmostEqual(backend._parse_k8s_cpu("500m"), 0.5)
+        self.assertAlmostEqual(backend._parse_k8s_cpu("2"), 2.0)
+        self.assertAlmostEqual(backend._parse_k8s_cpu(""), 1.0)
+
+        self.assertAlmostEqual(backend._parse_k8s_memory_gib("512Mi"), 0.5)
+        self.assertAlmostEqual(backend._parse_k8s_memory_gib("256Mi"), 0.25)
+        self.assertAlmostEqual(backend._parse_k8s_memory_gib("2Gi"), 2.0)
+        self.assertAlmostEqual(backend._parse_k8s_memory_gib("1G"), 1e9 / (1024**3), places=5)
+        self.assertAlmostEqual(backend._parse_k8s_memory_gib(None), 0.5)
+
+        self.assertEqual(backend._classify_gcs_method("WriteObject"), "class_a")
+        self.assertEqual(backend._classify_gcs_method("ListBuckets"), "class_a")
+        self.assertEqual(backend._classify_gcs_method("ReadObject"), "class_b")
+        self.assertEqual(backend._classify_gcs_method("GetBucketMetadata"), "class_b")
+        self.assertIsNone(backend._classify_gcs_method("DeleteObject"))
+
+    def test_cloud_run_mem_and_artifact_registry_exact_vs_fallback(self):
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        inventory = {"instances": [], "disks": [], "unused_static_ips": 0}
+        mon_u = {
+            "cloud_run_requests": 1000.0,
+            "cloud_run_instance_time": 100_000.0,
+            "gcs_class_a": 120.0,
+            "gcs_class_b": 450.0,
+            "bigquery_queries": 0.05,
+        }
+        cr_time_by_svc = {("us-central1", "api"): 100_000.0}
+        cr_specs = {"by_loc_svc": {("us-central1", "api"): {"cpu": 2.0, "mem_gib": 0.25}}, "by_svc": {}, "service_count": 1}
+        ar_data = {"storage_gib": 1.5, "repo_count": 2}
+        api_usage = {"total_requests": 42, "total_errors": 1, "services": [{"service": "run.googleapis.com", "requests": 42, "errors": 1}]}
+
+        # 精确探测模式
+        payload_exact = backend._build_monitoring_estimate(
+            "2026-12", mon_u, {}, {}, inventory, [],
+            cr_time_by_svc=cr_time_by_svc,
+            cloud_run_specs=cr_specs,
+            artifact_registry=ar_data,
+            api_usage=api_usage,
+            now=now,
+        )
+        ft_exact = {x["key"]: x for x in payload_exact["free_tier"]}
+        self.assertEqual(ft_exact["cloud_run_cpu"]["used"], 200_000.0)
+        self.assertEqual(ft_exact["cloud_run_cpu"]["status"], "exceeded")
+        self.assertEqual(ft_exact["cloud_run_mem"]["used"], 25_000.0)
+        self.assertEqual(ft_exact["artifact_registry"]["used"], 1.5)
+        self.assertEqual(ft_exact["artifact_registry"]["status"], "exceeded")
+        self.assertEqual(ft_exact["gcs_class_a"]["used"], 120.0)
+        self.assertEqual(ft_exact["gcs_class_b"]["used"], 450.0)
+        self.assertEqual(ft_exact["bigquery_queries"]["used"], 0.05)
+        self.assertEqual(payload_exact["api_usage"]["total_requests"], 42)
+
+        svc_map = {s["service"]: s for s in payload_exact["services"]}
+        cr_skus = {s["sku"]: s for s in svc_map["Cloud Run (公开价估算)"]["skus"]}
+        self.assertIn("Cloud Run Memory Allocation", cr_skus)
+        self.assertEqual(cr_skus["Cloud Run Memory Allocation"]["usage"], 25_000.0)
+        self.assertIn("Artifact Registry 镜像存储 (2 个仓库)", {s["sku"] for s in svc_map["Storage & Disk (公开价估算)"]["skus"]})
+
+        # 无权限回退模式（默认 1 vCPU / 0.5 GiB 且 Artifact Registry 为 0 并带提示）
+        payload_fb = backend._build_monitoring_estimate(
+            "2026-12", mon_u, {}, {}, inventory, [],
+            cr_time_by_svc=cr_time_by_svc,
+            cloud_run_specs=None,
+            artifact_registry=None,
+            now=now,
+        )
+        ft_fb = {x["key"]: x for x in payload_fb["free_tier"]}
+        self.assertEqual(ft_fb["cloud_run_cpu"]["used"], 100_000.0)
+        self.assertEqual(ft_fb["cloud_run_mem"]["used"], 50_000.0)
+        self.assertIn("roles/run.viewer", ft_fb["cloud_run_mem"]["note"])
+        self.assertEqual(ft_fb["artifact_registry"]["used"], 0.0)
+        self.assertIn("roles/artifactregistry.reader", ft_fb["artifact_registry"]["note"])
+
+    def test_cloud_run_and_artifact_registry_403_warnings(self):
+        fake_resp = SimpleNamespace(status_code=403)
+        fake_session = SimpleNamespace(get=lambda *a, **kw: fake_resp)
+        with (
+            patch.object(backend, "GCP_PROJECT_ID", "demo-proj"),
+            patch.object(backend, "_get_cloud_ro_session", return_value=fake_session),
+        ):
+            cr_res, cr_warn = backend._query_cloud_run_specs()
+            self.assertIsNone(cr_res)
+            self.assertTrue(any("roles/run.viewer" in w and "后重试" in w for w in cr_warn))
+
+            ar_res, ar_warn = backend._query_artifact_registry_storage()
+            self.assertIsNone(ar_res)
+            self.assertTrue(any("roles/artifactregistry.reader" in w and "后重试" in w for w in ar_warn))
 
 
 if __name__ == "__main__":

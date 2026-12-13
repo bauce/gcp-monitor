@@ -49,6 +49,7 @@ _BQ_CLIENT: Any = None
 _MON_CLIENT: Any = None
 _COMPUTE_SESSION: Any = None
 _LOGGING_SESSION: Any = None
+_CLOUD_RO_SESSION: Any = None
 
 FREE_E2_REGIONS = {"us-west1", "us-central1", "us-east1"}
 
@@ -183,6 +184,72 @@ def _get_logging_session():
                 creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/logging.read"])
                 _LOGGING_SESSION = AuthorizedSession(creds)
     return _LOGGING_SESSION
+
+
+def _get_cloud_ro_session():
+    global _CLOUD_RO_SESSION
+    if _CLOUD_RO_SESSION is None:
+        with _CLIENT_LOCK:
+            if _CLOUD_RO_SESSION is None:
+                import google.auth
+                from google.auth.transport.requests import AuthorizedSession
+                creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform.read-only"])
+                _CLOUD_RO_SESSION = AuthorizedSession(creds)
+    return _CLOUD_RO_SESSION
+
+
+def _parse_k8s_cpu(raw: str | None) -> float:
+    """解析 Kubernetes/Cloud Run CPU 规格（如 '1000m' -> 1.0, '2' -> 2.0）。"""
+    s = (raw or "").strip()
+    if not s:
+        return 1.0
+    try:
+        if s.endswith("m"):
+            val = float(s[:-1]) / 1000.0
+        else:
+            val = float(s)
+        return val if val > 0 else 1.0
+    except ValueError:
+        return 1.0
+
+
+def _parse_k8s_memory_gib(raw: str | None) -> float:
+    """解析 Kubernetes/Cloud Run 内存规格并换算为 GiB（如 '512Mi' -> 0.5, '1Gi' -> 1.0）。"""
+    s = (raw or "").strip()
+    if not s:
+        return 0.5
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)$", s)
+    if not m:
+        return 0.5
+    num = float(m.group(1))
+    unit = m.group(2)
+    factors = {
+        "": 1.0 / (1024**3),
+        "Ki": 1.0 / (1024**2),
+        "Mi": 1.0 / 1024.0,
+        "Gi": 1.0,
+        "Ti": 1024.0,
+        "K": 1e3 / (1024**3),
+        "M": 1e6 / (1024**3),
+        "G": 1e9 / (1024**3),
+        "T": 1e12 / (1024**3),
+    }
+    factor = factors.get(unit)
+    if factor is None or num <= 0:
+        return 0.5
+    return num * factor
+
+
+def _classify_gcs_method(method: str) -> str | None:
+    """将 Cloud Storage API method 分类为 class_a / class_b / None（免费操作如 delete）。"""
+    m = (method or "").lower()
+    if not m or "delete" in m or "cancel" in m:
+        return None
+    if any(w in m for w in ("write", "insert", "create", "list", "update", "patch", "compose", "rewrite", "copy", "set", "put", "post", "lock", "unlock", "restore")):
+        return "class_a"
+    if any(w in m for w in ("read", "get", "stat", "head", "test", "select")):
+        return "class_b"
+    return None
 
 
 def _month_progress(month: str, now: datetime | None = None) -> tuple[int, int, float, float, bool]:
@@ -524,6 +591,108 @@ def _query_deleted_vm_audit_configs(
     return _parse_audit_insert_entries(entries), []
 
 
+def _query_cloud_run_specs() -> tuple[dict[str, Any] | None, list[str]]:
+    """通过 Cloud Run v2 API 自动读取各服务的真实 vCPU 与内存配置。"""
+    if not GCP_PROJECT_ID:
+        return None, []
+
+    try:
+        session = _get_cloud_ro_session()
+    except Exception as exc:
+        logging.warning("Cloud Run spec auth failed: %s", exc)
+        return None, [f"Cloud Run 服务规格鉴权失败: {type(exc).__name__}"]
+
+    url = f"https://run.googleapis.com/v2/projects/{GCP_PROJECT_ID}/locations/-/services"
+    by_loc_svc: dict[tuple[str, str], dict[str, float]] = {}
+    by_svc: dict[str, dict[str, float]] = {}
+    service_count = 0
+    page_token: str | None = None
+
+    try:
+        for _ in range(10):
+            params = {"pageToken": page_token} if page_token else None
+            r = session.get(url, params=params, timeout=10)
+            if r.status_code == 403:
+                return None, ["缺少 Cloud Run 只读权限，无法自动读取各服务精确 vCPU/内存规格（当前按默认 1 vCPU / 0.5 GiB 估算），请为服务账号授权 roles/run.viewer 后重试。"]
+            r.raise_for_status()
+            data = r.json()
+            for svc_obj in data.get("services") or []:
+                full_name = str(svc_obj.get("name") or "")
+                parts = full_name.split("/")
+                loc = parts[3] if len(parts) >= 6 and parts[2] == "locations" else ""
+                svc_name = parts[-1] if parts else ""
+                if not svc_name:
+                    continue
+                containers = ((svc_obj.get("template") or {}).get("containers") or [])
+                cpu_total = 0.0
+                mem_total = 0.0
+                for c in containers:
+                    limits = ((c.get("resources") or {}).get("limits") or {})
+                    cpu_total += _parse_k8s_cpu(limits.get("cpu"))
+                    mem_total += _parse_k8s_memory_gib(limits.get("memory"))
+                if cpu_total <= 0:
+                    cpu_total = 1.0
+                if mem_total <= 0:
+                    mem_total = 0.5
+                spec = {"cpu": round(cpu_total, 4), "mem_gib": round(mem_total, 4)}
+                if loc:
+                    by_loc_svc[(loc, svc_name)] = spec
+                by_svc[svc_name] = spec
+                service_count += 1
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+    except Exception as exc:
+        logging.warning("Cloud Run specs query failed: %s", exc)
+        return None, [f"读取 Cloud Run 服务规格失败: {type(exc).__name__}"]
+
+    return {
+        "by_loc_svc": by_loc_svc,
+        "by_svc": by_svc,
+        "service_count": service_count,
+    }, []
+
+
+def _query_artifact_registry_storage() -> tuple[dict[str, Any] | None, list[str]]:
+    """通过 Artifact Registry API 读取项目下所有镜像/包仓库的存储大小。"""
+    if not GCP_PROJECT_ID:
+        return None, []
+
+    try:
+        session = _get_cloud_ro_session()
+    except Exception as exc:
+        logging.warning("Artifact Registry auth failed: %s", exc)
+        return None, [f"Artifact Registry 鉴权失败: {type(exc).__name__}"]
+
+    url = f"https://artifactregistry.googleapis.com/v1/projects/{GCP_PROJECT_ID}/locations/-/repositories"
+    total_bytes = 0
+    repo_count = 0
+    page_token: str | None = None
+
+    try:
+        for _ in range(10):
+            params = {"pageToken": page_token} if page_token else None
+            r = session.get(url, params=params, timeout=10)
+            if r.status_code == 403:
+                return None, ["缺少 Artifact Registry 只读权限，无法实时读取镜像仓库存储大小，请为服务账号授权 roles/artifactregistry.reader 后重试。"]
+            r.raise_for_status()
+            data = r.json()
+            for repo in data.get("repositories") or []:
+                total_bytes += int(repo.get("sizeBytes") or 0)
+                repo_count += 1
+            page_token = data.get("nextPageToken")
+            if not page_token:
+                break
+    except Exception as exc:
+        logging.warning("Artifact Registry query failed: %s", exc)
+        return None, [f"读取 Artifact Registry 存储失败: {type(exc).__name__}"]
+
+    return {
+        "storage_gib": round(total_bytes / (1024**3), 3),
+        "repo_count": repo_count,
+    }, []
+
+
 def _process_bigquery_rows(
     rows: list[Any],
     month: str,
@@ -745,36 +914,56 @@ def _query_bigquery(month: str) -> dict[str, Any] | None:
     return _process_bigquery_rows(rows, month)
 
 
-def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, dict[str, Any]], list[str]]:
-    """服务端按天聚合（86400s）并行拉取 Cloud Monitoring 实时指标，并保留按实例 ID 拆分的 uptime、出站流量与实例元数据。"""
+def _query_monitoring(month: str) -> dict[str, Any]:
+    """服务端按天聚合（86400s）并行拉取 Cloud Monitoring 实时指标（含 GCS Class A/B、BigQuery 扫描量与 API 调用次数）。"""
     usage: dict[str, float] = {}
     vm_uptime_by_id: dict[str, float] = {}
     vm_egress_by_id: dict[str, float] = {}
     vm_meta_by_id: dict[str, dict[str, Any]] = {}
+    cr_time_by_svc: dict[tuple[str, str], float] = {}
+    api_usage: dict[str, Any] = {"total_requests": 0, "total_errors": 0, "services": []}
     warnings: list[str] = []
+
+    def _empty_result() -> dict[str, Any]:
+        return {
+            "usage": usage,
+            "vm_uptime_by_id": vm_uptime_by_id,
+            "vm_egress_by_id": vm_egress_by_id,
+            "vm_meta_by_id": vm_meta_by_id,
+            "cr_time_by_svc": cr_time_by_svc,
+            "api_usage": api_usage,
+            "warnings": warnings,
+        }
+
     if not GCP_PROJECT_ID:
-        return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, ["未配置 GCP_PROJECT_ID，跳过 Cloud Monitoring 查询。"]
+        warnings.append("未配置 GCP_PROJECT_ID，跳过 Cloud Monitoring 查询。")
+        return _empty_result()
 
     year, mon = map(int, month.split("-"))
     start = datetime(year, mon, 1, tzinfo=timezone.utc)
     end = min(datetime(year, mon, calendar.monthrange(year, mon)[1], 23, 59, 59, tzinfo=timezone.utc), datetime.now(timezone.utc))
     if start >= end:
-        return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, warnings
+        return _empty_result()
 
     try:
         from google.cloud import monitoring_v3
         client = _get_monitoring_client()
     except Exception as exc:
-        return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, [f"Cloud Monitoring 初始化失败: {type(exc).__name__}"]
+        warnings.append(f"Cloud Monitoring 初始化失败: {type(exc).__name__}")
+        return _empty_result()
 
     specs = [
         ("cloud_run_requests", "run.googleapis.com/request_count", "sum", 1.0),
-        ("cloud_run_cpu", "run.googleapis.com/container/billable_instance_time", "sum", 1.0),
+        ("cloud_run_instance_time", "run.googleapis.com/container/billable_instance_time", "sum", 1.0),
         ("gcs_storage", "storage.googleapis.com/storage/total_bytes", "mean", 1.0 / (1024**3)),
+        ("gcs_ops", "storage.googleapis.com/api/request_count", "sum", 1.0),
+        ("gcs_egress_gib", "storage.googleapis.com/network/sent_bytes_count", "sum", 1.0 / (1024**3)),
         ("gce_uptime_total", "compute.googleapis.com/instance/uptime", "sum", 1.0 / 3600.0),
         ("network_egress_na", "compute.googleapis.com/instance/network/sent_bytes_count", "sum", 1.0 / (1024**3)),
         ("cloud_logging", "logging.googleapis.com/billing/bytes_ingested", "sum", 1.0 / (1024**3)),
         ("gce_reserved_cores", "compute.googleapis.com/instance/cpu/reserved_cores", "max", 1.0),
+        ("bigquery_queries", "bigquery.googleapis.com/query/scanned_bytes_billed", "sum", 1.0 / (1024**4)),
+        ("gcp_api_requests", "serviceruntime.googleapis.com/api/request_count", "sum", 1.0),
     ]
     interval = monitoring_v3.TimeInterval({"start_time": start, "end_time": end})
 
@@ -804,6 +993,8 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], d
         total = 0.0
         per_vm: dict[str, float] = {}
         per_vm_meta: dict[str, dict[str, Any]] = {}
+        extra: dict[str, Any] = {}
+
         for ts in series:
             pts = ts.points[:1] if mode == "mean" else ts.points
             if mode == "max":
@@ -812,6 +1003,7 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], d
             else:
                 s_val = sum(float(pt.value.int64_value or pt.value.double_value or 0.0) for pt in pts)
             total += s_val
+
             if key in ("gce_uptime_total", "network_egress_na", "gce_reserved_cores"):
                 inst_id = str(ts.resource.labels.get("instance_id") or "")
                 inst_name = str(ts.metric.labels.get("instance_name") or "")
@@ -837,14 +1029,56 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], d
                         entry["machine_type"] = mtype
                     if key == "gce_reserved_cores":
                         entry["reserved_cores"] = max(float(entry.get("reserved_cores") or 0.0), s_val * factor)
-        per_vm_rounded = {k: round(v, 3) for k, v in per_vm.items()}
-        return key, round(total * factor, 3), per_vm_rounded, per_vm_meta
+            elif key == "cloud_run_instance_time":
+                loc = str(ts.resource.labels.get("location") or "")
+                svc = str(ts.resource.labels.get("service_name") or ts.resource.labels.get("configuration_name") or "unknown")
+                cr_map = extra.setdefault("cr_time", {})
+                cr_map[(loc, svc)] = cr_map.get((loc, svc), 0.0) + (s_val * factor)
+            elif key == "gcs_ops":
+                cls_key = _classify_gcs_method(str(ts.metric.labels.get("method") or ""))
+                if cls_key:
+                    extra[cls_key] = extra.get(cls_key, 0.0) + (s_val * factor)
+            elif key == "gcp_api_requests":
+                svc_name = str(ts.resource.labels.get("service") or "unknown")
+                code_cls = str(ts.metric.labels.get("response_code_class") or "")
+                svc_stats = extra.setdefault("api_stats", {}).setdefault(svc_name, {"requests": 0, "errors": 0})
+                req_cnt = int(round(s_val * factor))
+                svc_stats["requests"] += req_cnt
+                if code_cls.startswith(("4", "5")):
+                    svc_stats["errors"] += req_cnt
 
-    with ThreadPoolExecutor(max_workers=7) as pool:
+        per_vm_rounded = {k: round(v, 3) for k, v in per_vm.items()}
+        return key, round(total * factor, 3), per_vm_rounded, per_vm_meta, extra
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
         for spec, fut in [(s, pool.submit(_fetch_one, s)) for s in specs]:
             try:
-                k, val, per_vm, per_vm_meta = fut.result(timeout=15)
-                usage[k] = val
+                k, val, per_vm, per_vm_meta, extra = fut.result(timeout=15)
+                if k == "gcs_ops":
+                    usage["gcs_class_a"] = round(extra.get("class_a", 0.0), 2)
+                    usage["gcs_class_b"] = round(extra.get("class_b", 0.0), 2)
+                elif k == "gcp_api_requests":
+                    api_stats = extra.get("api_stats") or {}
+                    sorted_svcs = sorted(
+                        (
+                            {"service": sname, "requests": st["requests"], "errors": st["errors"]}
+                            for sname, st in api_stats.items()
+                            if st["requests"] > 0
+                        ),
+                        key=lambda x: x["requests"],
+                        reverse=True,
+                    )
+                    api_usage = {
+                        "total_requests": sum(x["requests"] for x in sorted_svcs),
+                        "total_errors": sum(x["errors"] for x in sorted_svcs),
+                        "services": sorted_svcs[:20],
+                    }
+                else:
+                    usage[k] = val
+                    if k == "cloud_run_instance_time":
+                        usage["cloud_run_cpu"] = val
+                        if extra.get("cr_time"):
+                            cr_time_by_svc.update(extra["cr_time"])
                 for vm_key, meta in per_vm_meta.items():
                     dst = vm_meta_by_id.setdefault(vm_key, {})
                     for mk, mv in meta.items():
@@ -859,16 +1093,48 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], d
             except Exception as exc:
                 warnings.append(f"读取监控指标 {spec[1]} 失败: {type(exc).__name__}")
 
-    return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, warnings
+    return _empty_result()
 
 
-def _build_free_tier(bq_u: dict[str, float], mon_u: dict[str, float]) -> list[dict[str, Any]]:
+def _compute_cloud_run_cpu_mem(
+    mon_u: dict[str, float],
+    cr_time_by_svc: dict[tuple[str, str], float] | None,
+    cloud_run_specs: dict[str, Any] | None,
+) -> tuple[float, float, float, bool]:
+    """计算 Cloud Run 实例秒数、vCPU-秒 与 内存 GiB-秒；返回 (inst_s, vcpu_s, mem_s, specs_exact)。"""
+    specs_exact = cloud_run_specs is not None
+    by_loc_svc = (cloud_run_specs or {}).get("by_loc_svc") or {}
+    by_svc = (cloud_run_specs or {}).get("by_svc") or {}
+
+    if cr_time_by_svc:
+        inst_s = 0.0
+        vcpu_s = 0.0
+        mem_s = 0.0
+        for (loc, svc), sec in cr_time_by_svc.items():
+            inst_s += sec
+            spec = by_loc_svc.get((loc, svc)) or by_svc.get(svc) or {"cpu": 1.0, "mem_gib": 0.5}
+            vcpu_s += sec * float(spec.get("cpu") or 1.0)
+            mem_s += sec * float(spec.get("mem_gib") or 0.5)
+        return round(inst_s, 2), round(vcpu_s, 2), round(mem_s, 2), specs_exact
+
+    inst_s = float(mon_u.get("cloud_run_instance_time", mon_u.get("cloud_run_cpu", 0.0)) or 0.0)
+    return round(inst_s, 2), round(inst_s * 1.0, 2), round(inst_s * 0.5, 2), specs_exact
+
+
+def _build_free_tier(
+    bq_u: dict[str, float],
+    mon_u: dict[str, float],
+    extra_notes: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     items = []
     for key, name, group, limit, unit, note in ALWAYS_FREE_QUOTAS:
         used = round(bq_u[key], 2) if bq_u.get(key, 0) > 0 else round(mon_u.get(key, 0.0), 2)
         pct = round((used / limit) * 100, 1) if limit > 0 else 0.0
         status = "exceeded" if pct >= 100 else ("warning" if pct >= 80 else "ok")
-        items.append({"key": key, "name": name, "group": group, "used": used, "limit": limit, "unit": unit, "percent": pct, "status": status, "note": note})
+        final_note = note
+        if extra_notes and key in extra_notes and (used == 0 or key in ("cloud_run_cpu", "cloud_run_mem")):
+            final_note = f"{note}（{extra_notes[key]}）"
+        items.append({"key": key, "name": name, "group": group, "used": used, "limit": limit, "unit": unit, "percent": pct, "status": status, "note": final_note})
     return items
 
 
@@ -881,6 +1147,10 @@ def _build_monitoring_estimate(
     warnings: list[str],
     vm_meta_by_id: dict[str, dict[str, Any]] | None = None,
     deleted_vm_audit: dict[str, dict[Any, dict[str, Any]]] | None = None,
+    cr_time_by_svc: dict[tuple[str, str], float] | None = None,
+    cloud_run_specs: dict[str, Any] | None = None,
+    artifact_registry: dict[str, Any] | None = None,
+    api_usage: dict[str, Any] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """结合真实 Compute 资源配置（机型/区域/Spot/磁盘/外部IPv4/网络层级）+ 公开单价 + Cloud Monitoring 实时用量估算费用。"""
@@ -1158,7 +1428,7 @@ def _build_monitoring_estimate(
     net_gross = round(egress_gross + ip_gross, 2)
     net_cred = round(egress_cred + ip_cred, 2)
 
-    # Cloud Storage
+    # Cloud Storage & Artifact Registry
     gcs_gib = mon_u.get("gcs_storage", 0.0)
     gcs_gross = round(gcs_gib * 0.020 * month_ratio, 2)
     gcs_cred = round(-min(gcs_gib, 5.0) * 0.020 * month_ratio, 2)
@@ -1169,20 +1439,36 @@ def _build_monitoring_estimate(
             "gross": gcs_gross, "credits": gcs_cred, "net": round(max(0.0, gcs_gross + gcs_cred), 2),
         })
 
-    total_storage_gross = round(disk_gross + gcs_gross, 2)
-    total_storage_cred = round(disk_cred + gcs_cred, 2)
+    ar_gib = float((artifact_registry or {}).get("storage_gib") or 0.0)
+    ar_repos = int((artifact_registry or {}).get("repo_count") or 0)
+    ar_gross = round(ar_gib * 0.10 * month_ratio, 2) if artifact_registry is not None else 0.0
+    ar_cred = round(-min(ar_gib, 0.5) * 0.10 * month_ratio, 2) if artifact_registry is not None else 0.0
+    if artifact_registry is not None and ar_gib > 0:
+        storage_skus.append({
+            "sku": f"Artifact Registry 镜像存储 ({ar_repos} 个仓库)",
+            "usage": round(ar_gib, 3), "unit": "GiB",
+            "gross": ar_gross, "credits": ar_cred, "net": round(max(0.0, ar_gross + ar_cred), 2),
+        })
 
-    # Cloud Run
+    total_storage_gross = round(disk_gross + gcs_gross + ar_gross, 2)
+    total_storage_cred = round(disk_cred + gcs_cred + ar_cred, 2)
+
+    # Cloud Run（支持按服务精确规格计算 vCPU-秒 与 内存 GiB-秒）
     cr_req = mon_u.get("cloud_run_requests", 0.0)
-    cr_cpu = mon_u.get("cloud_run_cpu", 0.0)
+    cr_inst_s, cr_vcpu_s, cr_mem_s, cr_specs_exact = _compute_cloud_run_cpu_mem(
+        mon_u, cr_time_by_svc, cloud_run_specs
+    )
     cr_req_gross = round((cr_req / 1_000_000.0) * 0.40, 2)
     cr_req_cred = round(-(min(cr_req, 2_000_000.0) / 1_000_000.0) * 0.40, 2)
     cr_req_net = round(max(0.0, cr_req_gross + cr_req_cred), 2)
-    cr_cpu_gross = round(cr_cpu * 0.000024, 2)
-    cr_cpu_cred = round(-min(cr_cpu, 180_000.0) * 0.000024, 2)
+    cr_cpu_gross = round(cr_vcpu_s * 0.000024, 2)
+    cr_cpu_cred = round(-min(cr_vcpu_s, 180_000.0) * 0.000024, 2)
     cr_cpu_net = round(max(0.0, cr_cpu_gross + cr_cpu_cred), 2)
-    cr_gross = round(cr_req_gross + cr_cpu_gross, 2)
-    cr_cred = round(cr_req_cred + cr_cpu_cred, 2)
+    cr_mem_gross = round(cr_mem_s * 0.0000025, 2)
+    cr_mem_cred = round(-min(cr_mem_s, 360_000.0) * 0.0000025, 2)
+    cr_mem_net = round(max(0.0, cr_mem_gross + cr_mem_cred), 2)
+    cr_gross = round(cr_req_gross + cr_cpu_gross + cr_mem_gross, 2)
+    cr_cred = round(cr_req_cred + cr_cpu_cred + cr_mem_cred, 2)
     cr_net = round(max(0.0, cr_gross + cr_cred), 2)
 
     # Cloud Logging
@@ -1195,11 +1481,23 @@ def _build_monitoring_estimate(
     mon_u_enriched = dict(mon_u)
     mon_u_enriched["gce_e2_micro"] = round(e2_free_eligible_hours, 2)
     mon_u_enriched["gce_pd"] = round(pd_free_eligible_gib_mo, 2)
+    mon_u_enriched["cloud_run_cpu"] = round(cr_vcpu_s, 2)
+    mon_u_enriched["cloud_run_mem"] = round(cr_mem_s, 2)
+    if artifact_registry is not None:
+        mon_u_enriched["artifact_registry"] = round(ar_gib, 3)
     if standard_egress_gib > 0 or premium_egress_gib == 0:
         mon_u_enriched["network_egress_na"] = round(standard_egress_gib, 2)
     else:
         mon_u_enriched["network_egress_na"] = 0.0
-    free_tier = _build_free_tier({}, mon_u_enriched)
+
+    extra_ft_notes: dict[str, str] = {}
+    if not cr_specs_exact:
+        extra_ft_notes["cloud_run_cpu"] = "当前按默认 1 vCPU 估算，请授权 roles/run.viewer 后重试"
+        extra_ft_notes["cloud_run_mem"] = "当前按默认 0.5 GiB 估算，请授权 roles/run.viewer 后重试"
+    if artifact_registry is None:
+        extra_ft_notes["artifact_registry"] = "无权限读取，请授权 roles/artifactregistry.reader 后重试"
+
+    free_tier = _build_free_tier({}, mon_u_enriched, extra_notes=extra_ft_notes)
 
     total_gross = round(vm_gross + net_gross + total_storage_gross + cr_gross + log_gross, 2)
     total_cred = round(vm_cred + net_cred + total_storage_cred + cr_cred + log_cred, 2)
@@ -1249,17 +1547,23 @@ def _build_monitoring_estimate(
             "service": "Storage & Disk (公开价估算)",
             "category": "storage",
             "gross": total_storage_gross, "credits": total_storage_cred, "net": round(max(0.0, total_storage_gross + total_storage_cred), 2),
-            "usage_summary": f"{len(inventory['disks'])} 块磁盘 · GCS {gcs_gib:.2f} GiB" if inventory else f"GCS {gcs_gib:.2f} GiB",
+            "usage_summary": (
+                f"{len(inventory['disks'])} 块磁盘 · GCS {gcs_gib:.2f} GiB"
+                + (f" · AR {ar_gib:.2f} GiB" if artifact_registry is not None else "")
+                if inventory
+                else f"GCS {gcs_gib:.2f} GiB" + (f" · AR {ar_gib:.2f} GiB" if artifact_registry is not None else "")
+            ),
             "skus": storage_skus,
         },
         {
             "service": "Cloud Run (公开价估算)",
             "category": "cloud_run",
             "gross": cr_gross, "credits": cr_cred, "net": cr_net,
-            "usage_summary": f"{int(cr_req):,} 次请求 · {int(cr_cpu):,} 秒",
+            "usage_summary": f"{int(cr_req):,} 次请求 · {cr_vcpu_s:,.0f} vCPU-秒 · {cr_mem_s:,.0f} GiB-秒",
             "skus": [
                 {"sku": "Cloud Run Requests", "usage": int(cr_req), "unit": "requests", "gross": cr_req_gross, "credits": cr_req_cred, "net": cr_req_net},
-                {"sku": "Cloud Run Instance Time", "usage": int(cr_cpu), "unit": "s", "gross": cr_cpu_gross, "credits": cr_cpu_cred, "net": cr_cpu_net},
+                {"sku": "Cloud Run CPU Allocation", "usage": round(cr_vcpu_s, 1), "unit": "vCPU-s", "gross": cr_cpu_gross, "credits": cr_cpu_cred, "net": cr_cpu_net},
+                {"sku": "Cloud Run Memory Allocation", "usage": round(cr_mem_s, 1), "unit": "GiB-s", "gross": cr_mem_gross, "credits": cr_mem_cred, "net": cr_mem_net},
             ],
         },
     ]
@@ -1292,6 +1596,34 @@ def _build_monitoring_estimate(
     )
     local_warnings.insert(0, note)
 
+    gcs_egress_gib = float(mon_u.get("gcs_egress_gib") or 0.0)
+    network_metrics = [
+        {"label": "VM 网卡发送流量", "value": f"{total_egress_gib:.2f} GiB"},
+        {"label": "外部 IPv4 费用估算", "value": f"${ip_gross:.2f}"},
+    ]
+    if gcs_egress_gib > 0:
+        network_metrics.append({"label": "Cloud Storage 出站", "value": f"{gcs_egress_gib:.2f} GiB"})
+
+    storage_metrics = [
+        {"label": "永久性磁盘总计", "value": f"{int(sum(d['size_gb'] for d in inventory['disks']))} GiB" if inventory else "需 compute.viewer"},
+        {"label": "GCS 存储总量", "value": f"{gcs_gib:.2f} GiB"},
+        {
+            "label": "Artifact Registry 存储",
+            "value": (
+                f"{ar_gib:.2f} GiB ({ar_repos} 个仓库)"
+                if artifact_registry is not None
+                else "需授权 roles/artifactregistry.reader"
+            ),
+        },
+    ]
+
+    cr_spec_tag = "精确规格" if cr_specs_exact else "默认规格估算"
+    cloud_run_metrics = [
+        {"label": "Cloud Run 请求数", "value": f"{int(cr_req):,} 次"},
+        {"label": f"vCPU 时长 ({cr_spec_tag})", "value": f"{cr_vcpu_s:,.1f} vCPU-秒"},
+        {"label": f"内存时长 ({cr_spec_tag})", "value": f"{cr_mem_s:,.1f} GiB-秒"},
+    ]
+
     return {
         "meta": {
             "project_id": GCP_PROJECT_ID or "unconfigured",
@@ -1318,24 +1650,15 @@ def _build_monitoring_estimate(
         "categories": {
             "network": {
                 "gross": net_gross, "credits": net_cred, "net": round(max(0.0, net_gross + net_cred), 2),
-                "metrics": [
-                    {"label": "VM 网卡发送流量", "value": f"{total_egress_gib:.2f} GiB"},
-                    {"label": "外部 IPv4 费用估算", "value": f"${ip_gross:.2f}"},
-                ],
+                "metrics": network_metrics,
             },
             "storage": {
                 "gross": total_storage_gross, "credits": total_storage_cred, "net": round(max(0.0, total_storage_gross + total_storage_cred), 2),
-                "metrics": [
-                    {"label": "永久性磁盘总计", "value": f"{int(sum(d['size_gb'] for d in inventory['disks']))} GiB" if inventory else "需 compute.viewer"},
-                    {"label": "GCS 存储总量", "value": f"{gcs_gib:.2f} GiB"},
-                ],
+                "metrics": storage_metrics,
             },
             "cloud_run": {
                 "gross": cr_gross, "credits": cr_cred, "net": cr_net,
-                "metrics": [
-                    {"label": "Cloud Run 请求数", "value": f"{int(cr_req):,} 次"},
-                    {"label": "计费实例时长", "value": f"{int(cr_cpu):,} 秒"},
-                ],
+                "metrics": cloud_run_metrics,
             },
             "compute": {
                 "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
@@ -1343,6 +1666,7 @@ def _build_monitoring_estimate(
             },
         },
         "free_tier": free_tier,
+        "api_usage": api_usage or {"total_requests": 0, "total_errors": 0, "services": []},
     }
 
 
@@ -1391,60 +1715,97 @@ def gcp_monitor(request):
 
     warnings: list[str] = []
     bq_data = None
-    mon_usage: dict[str, float] = {}
-    vm_uptime_by_id: dict[str, float] = {}
-    vm_egress_by_id: dict[str, float] = {}
-    vm_meta_by_id: dict[str, dict[str, Any]] = {}
+    mon_res: dict[str, Any] = {
+        "usage": {},
+        "vm_uptime_by_id": {},
+        "vm_egress_by_id": {},
+        "vm_meta_by_id": {},
+        "cr_time_by_svc": {},
+        "api_usage": {"total_requests": 0, "total_errors": 0, "services": []},
+        "warnings": [],
+    }
     inventory: dict[str, Any] | None = None
+    cloud_run_specs: dict[str, Any] | None = None
+    artifact_registry: dict[str, Any] | None = None
 
-    if BILLING_BQ_TABLE:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            bq_fut = pool.submit(_query_bigquery, month)
-            mon_fut = pool.submit(_query_monitoring, month)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        mon_fut = pool.submit(_query_monitoring, month)
+        cr_fut = pool.submit(_query_cloud_run_specs)
+        ar_fut = pool.submit(_query_artifact_registry_storage)
+        bq_fut = pool.submit(_query_bigquery, month) if BILLING_BQ_TABLE else None
+        inv_fut = None if BILLING_BQ_TABLE else pool.submit(_query_compute_inventory)
 
+        if bq_fut is not None:
             try:
                 bq_data = bq_fut.result(timeout=25)
             except Exception as exc:
                 logging.warning("BigQuery query failed: %s", exc)
                 warnings.append(f"BigQuery 查询失败: {type(exc).__name__}")
 
-            try:
-                mon_usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, mon_warn = mon_fut.result(timeout=20)
-                warnings.extend(mon_warn)
-            except Exception as exc:
-                warnings.append(f"Cloud Monitoring 查询超时: {type(exc).__name__}")
+        try:
+            mon_res = mon_fut.result(timeout=20)
+            warnings.extend(mon_res.get("warnings") or [])
+        except Exception as exc:
+            warnings.append(f"Cloud Monitoring 查询超时: {type(exc).__name__}")
 
-        if bq_data is None:
-            try:
-                inventory, inv_warn = _query_compute_inventory()
-                warnings.extend(inv_warn)
-            except Exception as exc:
-                warnings.append(f"Compute 资源配置读取失败: {type(exc).__name__}")
-    else:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            mon_fut = pool.submit(_query_monitoring, month)
-            inv_fut = pool.submit(_query_compute_inventory)
+        try:
+            cloud_run_specs, cr_warn = cr_fut.result(timeout=12)
+            warnings.extend(cr_warn)
+        except Exception as exc:
+            warnings.append(f"读取 Cloud Run 服务规格超时: {type(exc).__name__}")
 
-            try:
-                mon_usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, mon_warn = mon_fut.result(timeout=20)
-                warnings.extend(mon_warn)
-            except Exception as exc:
-                warnings.append(f"Cloud Monitoring 查询超时: {type(exc).__name__}")
+        try:
+            artifact_registry, ar_warn = ar_fut.result(timeout=12)
+            warnings.extend(ar_warn)
+        except Exception as exc:
+            warnings.append(f"读取 Artifact Registry 存储超时: {type(exc).__name__}")
 
+        if inv_fut is not None:
             try:
                 inventory, inv_warn = inv_fut.result(timeout=15)
                 warnings.extend(inv_warn)
             except Exception as exc:
                 warnings.append(f"Compute 资源配置读取超时: {type(exc).__name__}")
 
+    if BILLING_BQ_TABLE and bq_data is None:
+        try:
+            inventory, inv_warn = _query_compute_inventory()
+            warnings.extend(inv_warn)
+        except Exception as exc:
+            warnings.append(f"Compute 资源配置读取失败: {type(exc).__name__}")
+
+    mon_usage = dict(mon_res.get("usage") or {})
+    vm_uptime_by_id = dict(mon_res.get("vm_uptime_by_id") or {})
+    vm_egress_by_id = dict(mon_res.get("vm_egress_by_id") or {})
+    vm_meta_by_id = dict(mon_res.get("vm_meta_by_id") or {})
+    cr_time_by_svc = dict(mon_res.get("cr_time_by_svc") or {})
+    api_usage = dict(mon_res.get("api_usage") or {"total_requests": 0, "total_errors": 0, "services": []})
+
     if bq_data:
-        free_tier = _build_free_tier(bq_data.get("ft_usage", {}), mon_usage)
+        _, cr_vcpu_s, cr_mem_s, cr_specs_exact = _compute_cloud_run_cpu_mem(
+            mon_usage, cr_time_by_svc, cloud_run_specs
+        )
+        if cr_vcpu_s > 0 or cr_mem_s > 0:
+            mon_usage["cloud_run_cpu"] = cr_vcpu_s
+            mon_usage["cloud_run_mem"] = cr_mem_s
+        if artifact_registry is not None and artifact_registry["storage_gib"] > 0:
+            mon_usage["artifact_registry"] = artifact_registry["storage_gib"]
+
+        extra_ft_notes: dict[str, str] = {}
+        if not cr_specs_exact:
+            extra_ft_notes["cloud_run_cpu"] = "当前按默认 1 vCPU 估算，请授权 roles/run.viewer 后重试"
+            extra_ft_notes["cloud_run_mem"] = "当前按默认 0.5 GiB 估算，请授权 roles/run.viewer 后重试"
+        if artifact_registry is None:
+            extra_ft_notes["artifact_registry"] = "无权限读取，请授权 roles/artifactregistry.reader 后重试"
+
+        free_tier = _build_free_tier(bq_data.get("ft_usage", {}), mon_usage, extra_notes=extra_ft_notes)
+        has_monitoring = any(v > 0 for v in mon_usage.values()) or bool(api_usage.get("total_requests"))
         payload = {
             "meta": {
                 "project_id": GCP_PROJECT_ID or "unknown",
                 "billing_period": month,
                 "currency": bq_data["currency"],
-                "data_source": "bigquery+monitoring" if mon_usage else "bigquery",
+                "data_source": "bigquery+monitoring" if has_monitoring else "bigquery",
                 "last_updated": datetime.now(timezone.utc).isoformat(),
                 "warnings": warnings,
             },
@@ -1453,6 +1814,7 @@ def gcp_monitor(request):
             "services": bq_data["services"],
             "categories": bq_data["categories"],
             "free_tier": free_tier,
+            "api_usage": api_usage,
         }
     else:
         deleted_vm_audit = None
@@ -1486,6 +1848,10 @@ def gcp_monitor(request):
             warnings,
             vm_meta_by_id=vm_meta_by_id,
             deleted_vm_audit=deleted_vm_audit,
+            cr_time_by_svc=cr_time_by_svc,
+            cloud_run_specs=cloud_run_specs,
+            artifact_registry=artifact_registry,
+            api_usage=api_usage,
         )
 
     _cache_set(month, payload, CACHE_TTL_SECONDS)

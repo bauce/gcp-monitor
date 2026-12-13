@@ -645,6 +645,66 @@ html, body {
   text-align: right;
 }
 
+/* API Usage Card */
+.api-usage-card {
+  margin-top: 14px;
+}
+
+.api-usage-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.api-usage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.api-row {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.api-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.84rem;
+  margin-bottom: 6px;
+}
+
+.api-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+
+.api-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.api-bar-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.api-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
 /* Services & SKU */
 .services-list {
   display: flex;

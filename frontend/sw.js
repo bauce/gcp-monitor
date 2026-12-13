@@ -1,4 +1,4 @@
-const CACHE_NAME = "gcp-monitor-shell-v5";
+const CACHE_NAME = "gcp-monitor-shell-v6";
 const API_CACHE = "gcp-monitor-api-v1";
 
 const SHELL_ASSETS = [

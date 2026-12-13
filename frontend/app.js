@@ -313,6 +313,17 @@
         ft("bigquery_queries", "BigQuery 查询扫描量", "数据", +(0.12 * scale).toFixed(2), 1.0, "TiB", "每月 1 TiB 免费查询"),
         ft("cloud_logging", "Cloud Logging 日志摄取", "运维", +(6.4 * scale).toFixed(1), 50.0, "GiB", "每项目每月前 50 GiB 免费"),
       ],
+      api_usage: {
+        total_requests: Math.round(128400 * scale),
+        total_errors: Math.round(42 * scale),
+        services: [
+          { service: "run.googleapis.com", requests: Math.round(64200 * scale), errors: Math.round(12 * scale) },
+          { service: "storage.googleapis.com", requests: Math.round(31800 * scale), errors: Math.round(5 * scale) },
+          { service: "compute.googleapis.com", requests: Math.round(18400 * scale), errors: Math.round(18 * scale) },
+          { service: "monitoring.googleapis.com", requests: Math.round(9200 * scale), errors: 0 },
+          { service: "bigquery.googleapis.com", requests: Math.round(4800 * scale), errors: Math.round(7 * scale) },
+        ],
+      },
     };
   }
 
@@ -487,6 +498,7 @@
     renderTopFreeTier(ft);
     renderFreeTierFull(ft);
     renderCategories(d.categories || {}, cur);
+    renderApiUsage(d.api_usage || null);
     renderServices(d.services || [], cur);
   }
 
@@ -677,6 +689,54 @@
                 .join("")}
             </div>
           </article>
+        `;
+      })
+      .join("");
+  }
+
+  function renderApiUsage(apiUsage) {
+    const totalEl = document.getElementById("apiTotalBadge");
+    const errEl = document.getElementById("apiErrorBadge");
+    const listEl = document.getElementById("apiUsageList");
+    if (!totalEl || !errEl || !listEl) return;
+
+    const total = Number(apiUsage?.total_requests || 0);
+    const errors = Number(apiUsage?.total_errors || 0);
+    const services = Array.isArray(apiUsage?.services) ? apiUsage.services : [];
+
+    totalEl.textContent = `总计 ${fmtNum(total)} 次`;
+    if (errors > 0) {
+      errEl.textContent = `异常 ${fmtNum(errors)} 次`;
+      errEl.className = `chip ${errors / Math.max(1, total) > 0.05 ? "chip-danger" : "chip-warn"}`;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.classList.add("hidden");
+    }
+
+    if (!services.length) {
+      listEl.innerHTML = `<div class="empty-state">暂无 API 调用监控数据</div>`;
+      return;
+    }
+
+    const maxReq = Math.max(...services.map((s) => Number(s.requests || 0)), 1);
+    listEl.innerHTML = services
+      .map((s) => {
+        const req = Number(s.requests || 0);
+        const err = Number(s.errors || 0);
+        const pct = Math.max(2, Math.round((req / maxReq) * 100));
+        return `
+          <div class="api-row">
+            <div class="api-row-top">
+              <span class="api-name">${escapeHtml(s.service)}</span>
+              <span class="api-counts">
+                ${err > 0 ? `<span class="chip chip-warn">异常 ${fmtNum(err)}</span>` : ""}
+                <strong>${fmtNum(req)} 次</strong>
+              </span>
+            </div>
+            <div class="api-bar-track">
+              <div class="api-bar-fill" style="width:${pct}%"></div>
+            </div>
+          </div>
         `;
       })
       .join("");

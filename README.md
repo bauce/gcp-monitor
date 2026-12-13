@@ -52,7 +52,11 @@ gcloud run deploy gcp-monitor-fn \
   --set-env-vars "GCP_PROJECT_ID=你的项目ID,BILLING_BQ_TABLE=项目ID.数据集.gcp_billing_export_v1_XXXXXX,API_KEY=你的密钥,CORS_ORIGINS=*"
 ```
 
-> 权限提示：确保该函数使用的服务账号具备三个核心只读角色：`roles/bigquery.dataViewer`、`roles/bigquery.jobUser`、`roles/monitoring.viewer`。如需在 BigQuery 同步前读取真实 VM 机型、磁盘类型与外部 IPv4 进行精确估算，可额外授予 `roles/compute.viewer`；如需还原**已删除实例**的 Spot 折扣、精确机型与外部 IPv4，可再授予 `roles/logging.viewer`（读取 Admin Activity 审计日志）。
+> 权限提示：确保该函数使用的服务账号具备三个核心只读角色：`roles/bigquery.dataViewer`、`roles/bigquery.jobUser`、`roles/monitoring.viewer`。如需启用以下增强探测能力，可按需授予对应只读角色（未授权时会自动在页面提示并优雅回退）：
+> - `roles/compute.viewer`：读取真实 VM 机型、区域、Spot、磁盘类型与外部 IPv4
+> - `roles/logging.viewer`：从 Admin Activity 审计日志还原已删除实例的 Spot 折扣与精确机型
+> - `roles/run.viewer`：读取各 Cloud Run 服务的真实 vCPU 与内存规格（精确计算内存 GiB-秒 与 vCPU-秒）
+> - `roles/artifactregistry.reader`：实时读取 Artifact Registry 仓库存储大小
 
 ---
 

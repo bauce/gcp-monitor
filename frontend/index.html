@@ -158,6 +158,19 @@
 
       <section id="tab-usage" class="tab-panel">
         <div id="categoryGrid" class="category-grid"></div>
+        <article class="card api-usage-card">
+          <div class="card-header">
+            <div>
+              <h2>GCP API 实时访问次数</h2>
+              <p class="card-sub">本月项目内各已启用 Google Cloud API 调用统计与异常请求分布</p>
+            </div>
+            <div class="api-usage-badges">
+              <span id="apiTotalBadge" class="chip chip-info">总计 0 次</span>
+              <span id="apiErrorBadge" class="chip chip-warn hidden">异常 0 次</span>
+            </div>
+          </div>
+          <div id="apiUsageList" class="api-usage-list"></div>
+        </article>
       </section>
 
       <section id="tab-services" class="tab-panel">
