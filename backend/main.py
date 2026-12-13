@@ -194,6 +194,46 @@ def _vm_hourly_price(machine_type: str, region: str, is_spot: bool) -> float:
     return price * 0.30 if is_spot else price
 
 
+def _extract_ts_machine_type(ts: Any) -> str:
+    """从 Cloud Monitoring TimeSeries 元数据中安全读取 machine_type。"""
+    try:
+        metadata = getattr(ts, "metadata", None)
+        sys_labels = getattr(metadata, "system_labels", None) if metadata is not None else None
+        if not sys_labels:
+            return ""
+        if isinstance(sys_labels, dict):
+            return str(sys_labels.get("machine_type") or "")
+        fields = getattr(sys_labels, "fields", None)
+        if fields and "machine_type" in fields:
+            val = fields["machine_type"]
+            return str(getattr(val, "string_value", None) or val or "")
+        if hasattr(sys_labels, "get"):
+            return str(sys_labels.get("machine_type") or "")
+    except Exception:
+        return ""
+    return ""
+
+
+def _infer_machine_type(meta: dict[str, Any]) -> tuple[str, bool]:
+    """根据监控元数据或 reserved_cores 推断机型；返回 (machine_type, is_inferred)。"""
+    raw_mt = str(meta.get("machine_type") or "").strip()
+    if raw_mt:
+        return raw_mt.rsplit("/", 1)[-1], False
+    try:
+        cores = float(meta.get("reserved_cores") or 0.0)
+    except (TypeError, ValueError):
+        cores = 0.0
+    if cores <= 0:
+        return "e2-micro", True
+    if cores <= 0.30:
+        return "e2-micro", True
+    if cores <= 0.75:
+        return "e2-small", True
+    if cores <= 1.5:
+        return "e2-medium", True
+    return f"e2-standard-{max(2, int(round(cores)))}", True
+
+
 def _cors_headers(request) -> dict[str, str]:
     origin = (request.headers.get("Origin") or "").strip()
     allowed = [o.strip() for o in CORS_ORIGINS.split(",") if o.strip()]
@@ -571,47 +611,51 @@ def _query_bigquery(month: str) -> dict[str, Any] | None:
     return _process_bigquery_rows(rows, month)
 
 
-def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], dict[str, float], list[str]]:
-    """服务端按天聚合（86400s）并行拉取 Cloud Monitoring 实时指标，并保留按实例 ID 拆分的 uptime 与出站流量。"""
+def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, dict[str, Any]], list[str]]:
+    """服务端按天聚合（86400s）并行拉取 Cloud Monitoring 实时指标，并保留按实例 ID 拆分的 uptime、出站流量与实例元数据。"""
     usage: dict[str, float] = {}
     vm_uptime_by_id: dict[str, float] = {}
     vm_egress_by_id: dict[str, float] = {}
+    vm_meta_by_id: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     if not GCP_PROJECT_ID:
-        return usage, vm_uptime_by_id, vm_egress_by_id, ["未配置 GCP_PROJECT_ID，跳过 Cloud Monitoring 查询。"]
+        return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, ["未配置 GCP_PROJECT_ID，跳过 Cloud Monitoring 查询。"]
 
     year, mon = map(int, month.split("-"))
     start = datetime(year, mon, 1, tzinfo=timezone.utc)
     end = min(datetime(year, mon, calendar.monthrange(year, mon)[1], 23, 59, 59, tzinfo=timezone.utc), datetime.now(timezone.utc))
     if start >= end:
-        return usage, vm_uptime_by_id, vm_egress_by_id, warnings
+        return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, warnings
 
     try:
         from google.cloud import monitoring_v3
         client = _get_monitoring_client()
     except Exception as exc:
-        return usage, vm_uptime_by_id, vm_egress_by_id, [f"Cloud Monitoring 初始化失败: {type(exc).__name__}"]
+        return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, [f"Cloud Monitoring 初始化失败: {type(exc).__name__}"]
 
     specs = [
-        ("cloud_run_requests", "run.googleapis.com/request_count", False, 1.0),
-        ("cloud_run_cpu", "run.googleapis.com/container/billable_instance_time", False, 1.0),
-        ("gcs_storage", "storage.googleapis.com/storage/total_bytes", True, 1.0 / (1024**3)),
-        ("gce_uptime_total", "compute.googleapis.com/instance/uptime", False, 1.0 / 3600.0),
-        ("network_egress_na", "compute.googleapis.com/instance/network/sent_bytes_count", False, 1.0 / (1024**3)),
-        ("cloud_logging", "logging.googleapis.com/billing/bytes_ingested", False, 1.0 / (1024**3)),
+        ("cloud_run_requests", "run.googleapis.com/request_count", "sum", 1.0),
+        ("cloud_run_cpu", "run.googleapis.com/container/billable_instance_time", "sum", 1.0),
+        ("gcs_storage", "storage.googleapis.com/storage/total_bytes", "mean", 1.0 / (1024**3)),
+        ("gce_uptime_total", "compute.googleapis.com/instance/uptime", "sum", 1.0 / 3600.0),
+        ("network_egress_na", "compute.googleapis.com/instance/network/sent_bytes_count", "sum", 1.0 / (1024**3)),
+        ("cloud_logging", "logging.googleapis.com/billing/bytes_ingested", "sum", 1.0 / (1024**3)),
+        ("gce_reserved_cores", "compute.googleapis.com/instance/cpu/reserved_cores", "max", 1.0),
     ]
     interval = monitoring_v3.TimeInterval({"start_time": start, "end_time": end})
 
     def _fetch_one(spec):
-        key, metric, is_gauge, factor = spec
+        key, metric, mode, factor = spec
+        if mode == "mean":
+            aligner = monitoring_v3.Aggregation.Aligner.ALIGN_MEAN
+        elif mode == "max":
+            aligner = monitoring_v3.Aggregation.Aligner.ALIGN_MAX
+        else:
+            aligner = monitoring_v3.Aggregation.Aligner.ALIGN_SUM
         agg = monitoring_v3.Aggregation(
             {
                 "alignment_period": {"seconds": 86400},
-                "per_series_aligner": (
-                    monitoring_v3.Aggregation.Aligner.ALIGN_MEAN
-                    if is_gauge
-                    else monitoring_v3.Aggregation.Aligner.ALIGN_SUM
-                ),
+                "per_series_aligner": aligner,
             }
         )
         series = client.list_time_series(
@@ -625,22 +669,55 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], d
         )
         total = 0.0
         per_vm: dict[str, float] = {}
+        per_vm_meta: dict[str, dict[str, Any]] = {}
         for ts in series:
-            pts = ts.points[:1] if is_gauge else ts.points
-            s_val = sum(float(pt.value.int64_value or pt.value.double_value or 0.0) for pt in pts)
+            pts = ts.points[:1] if mode == "mean" else ts.points
+            if mode == "max":
+                vals = [float(pt.value.int64_value or pt.value.double_value or 0.0) for pt in pts]
+                s_val = max(vals) if vals else 0.0
+            else:
+                s_val = sum(float(pt.value.int64_value or pt.value.double_value or 0.0) for pt in pts)
             total += s_val
-            if key in ("gce_uptime_total", "network_egress_na"):
-                inst_id = str(ts.resource.labels.get("instance_id") or ts.metric.labels.get("instance_name") or "")
-                if inst_id:
-                    per_vm[inst_id] = per_vm.get(inst_id, 0.0) + (s_val * factor)
+            if key in ("gce_uptime_total", "network_egress_na", "gce_reserved_cores"):
+                inst_id = str(ts.resource.labels.get("instance_id") or "")
+                inst_name = str(ts.metric.labels.get("instance_name") or "")
+                vm_key = inst_id or inst_name
+                if vm_key:
+                    if mode == "max":
+                        per_vm[vm_key] = max(per_vm.get(vm_key, 0.0), s_val * factor)
+                    else:
+                        per_vm[vm_key] = per_vm.get(vm_key, 0.0) + (s_val * factor)
+                    zone = str(ts.resource.labels.get("zone") or "")
+                    region = "-".join(zone.split("-")[:-1]) if "-" in zone else zone
+                    mtype = _extract_ts_machine_type(ts)
+                    entry = per_vm_meta.setdefault(vm_key, {})
+                    if inst_id and not entry.get("id"):
+                        entry["id"] = inst_id
+                    if inst_name and not entry.get("name"):
+                        entry["name"] = inst_name
+                    if zone and not entry.get("zone"):
+                        entry["zone"] = zone
+                    if region and not entry.get("region"):
+                        entry["region"] = region
+                    if mtype and not entry.get("machine_type"):
+                        entry["machine_type"] = mtype
+                    if key == "gce_reserved_cores":
+                        entry["reserved_cores"] = max(float(entry.get("reserved_cores") or 0.0), s_val * factor)
         per_vm_rounded = {k: round(v, 3) for k, v in per_vm.items()}
-        return key, round(total * factor, 3), per_vm_rounded
+        return key, round(total * factor, 3), per_vm_rounded, per_vm_meta
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         for spec, fut in [(s, pool.submit(_fetch_one, s)) for s in specs]:
             try:
-                k, val, per_vm = fut.result(timeout=15)
+                k, val, per_vm, per_vm_meta = fut.result(timeout=15)
                 usage[k] = val
+                for vm_key, meta in per_vm_meta.items():
+                    dst = vm_meta_by_id.setdefault(vm_key, {})
+                    for mk, mv in meta.items():
+                        if mk == "reserved_cores":
+                            dst[mk] = max(float(dst.get(mk) or 0.0), float(mv or 0.0))
+                        elif mv and not dst.get(mk):
+                            dst[mk] = mv
                 if k == "gce_uptime_total" and per_vm:
                     vm_uptime_by_id.update(per_vm)
                 elif k == "network_egress_na" and per_vm:
@@ -648,7 +725,7 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], d
             except Exception as exc:
                 warnings.append(f"读取监控指标 {spec[1]} 失败: {type(exc).__name__}")
 
-    return usage, vm_uptime_by_id, vm_egress_by_id, warnings
+    return usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, warnings
 
 
 def _build_free_tier(bq_u: dict[str, float], mon_u: dict[str, float]) -> list[dict[str, Any]]:
@@ -668,6 +745,7 @@ def _build_monitoring_estimate(
     vm_egress_by_id: dict[str, float],
     inventory: dict[str, Any] | None,
     warnings: list[str],
+    vm_meta_by_id: dict[str, dict[str, Any]] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """结合真实 Compute 资源配置（机型/区域/Spot/磁盘/外部IPv4/网络层级）+ 公开单价 + Cloud Monitoring 实时用量估算费用。"""
@@ -688,6 +766,7 @@ def _build_monitoring_estimate(
     standard_vm_count = 0
     premium_vm_count = 0
     vm_tier_by_key: dict[str, str] = {}
+    deleted_vm_count = 0
 
     local_warnings = list(warnings)
     if not is_current_month and inventory and days_elapsed > 0:
@@ -695,13 +774,26 @@ def _build_monitoring_estimate(
 
     if inventory:
         free_e2_budget_h = 744.0
+        seen_vm_ids: set[str] = set()
+        seen_vm_names: set[str] = set()
+        matched_uptime_keys: set[str] = set()
+
         for vm in inventory["instances"]:
             if vm["id"]:
+                seen_vm_ids.add(vm["id"])
                 vm_tier_by_key[vm["id"]] = vm["network_tier"]
             if vm["name"]:
+                seen_vm_names.add(vm["name"])
                 vm_tier_by_key[vm["name"]] = vm["network_tier"]
 
-            hrs = vm_uptime_by_id.get(vm["id"], vm_uptime_by_id.get(vm["name"], 0.0))
+            if vm["id"] and vm["id"] in vm_uptime_by_id:
+                hrs = vm_uptime_by_id[vm["id"]]
+                matched_uptime_keys.add(vm["id"])
+            elif vm["name"] and vm["name"] in vm_uptime_by_id:
+                hrs = vm_uptime_by_id[vm["name"]]
+                matched_uptime_keys.add(vm["name"])
+            else:
+                hrs = 0.0
             if hrs <= 0 and vm["status"] == "RUNNING" and is_current_month:
                 hrs = elapsed_hours
             rate = _vm_hourly_price(vm["machine_type"], vm["region"], vm["is_spot"])
@@ -736,6 +828,39 @@ def _build_monitoring_estimate(
                     "usage": round(hrs, 1), "unit": "小时",
                     "gross": ig, "credits": 0.0, "net": ig,
                 })
+
+        # 补充本月内已删除但仍有 Cloud Monitoring 运行时长记录的实例
+        for vm_key, hrs in vm_uptime_by_id.items():
+            if hrs <= 0 or vm_key in matched_uptime_keys or vm_key in seen_vm_ids:
+                continue
+            meta = (vm_meta_by_id or {}).get(vm_key, {})
+            if meta.get("id") and meta["id"] in seen_vm_ids:
+                continue
+            name = meta.get("name") or vm_key
+            region = meta.get("region") or ""
+            mtype, is_inferred = _infer_machine_type(meta)
+            rate = _vm_hourly_price(mtype, region, is_spot=False)
+            g = round(hrs * rate, 2)
+            c = 0.0
+            if mtype.lower() == "e2-micro" and region in FREE_E2_REGIONS:
+                e2_free_eligible_hours += hrs
+                covered_h = min(hrs, free_e2_budget_h)
+                free_e2_budget_h -= covered_h
+                c = round(-covered_h * rate, 2)
+            vm_gross += g
+            vm_cred += c
+            deleted_vm_count += 1
+            mtype_label = f"约 {mtype}" if is_inferred else mtype
+            compute_skus.append({
+                "sku": f"{name} (已删除 · {mtype_label} · {region or '未知区域'})",
+                "usage": round(hrs, 1), "unit": "小时",
+                "gross": g, "credits": c, "net": round(max(0.0, g + c), 2),
+            })
+
+        if deleted_vm_count > 0:
+            local_warnings.append(
+                f"检测到本月有 {deleted_vm_count} 台已删除实例的监控运行时长，已按监控保留核心数推算机型并计入费用（已删除磁盘与外网 IP 需等 BigQuery 账单同步后补齐）。"
+            )
 
         # 闲置静态 IP（$0.01/h）
         if inventory["unused_static_ips"] > 0 and elapsed_hours > 0:
@@ -883,7 +1008,11 @@ def _build_monitoring_estimate(
             "service": "Compute Engine (公开价估算)",
             "category": "compute",
             "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
-            "usage_summary": f"{len(inventory['instances'])} 台实例" if inventory else f"累计 {mon_u.get('gce_uptime_total', 0):.1f} 小时",
+            "usage_summary": (
+                f"{len(inventory['instances'])} 台存活 · {deleted_vm_count} 台已删除"
+                if inventory and deleted_vm_count > 0
+                else (f"{len(inventory['instances'])} 台实例" if inventory else f"累计 {mon_u.get('gce_uptime_total', 0):.1f} 小时")
+            ),
             "skus": compute_skus,
         },
         {
@@ -989,7 +1118,14 @@ def _build_monitoring_estimate(
                 "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
                 "metrics": [
                     {"label": "e2-micro 免费区时长", "value": f"{e2_free_eligible_hours:.1f} / 744 小时"},
-                    {"label": "实例总数", "value": f"{len(inventory['instances'])} 台" if inventory else "需 compute.viewer"},
+                    {
+                        "label": "实例总数",
+                        "value": (
+                            f"{len(inventory['instances'])} 台存活 / {deleted_vm_count} 台已删"
+                            if inventory and deleted_vm_count > 0
+                            else (f"{len(inventory['instances'])} 台" if inventory else "需 compute.viewer")
+                        ),
+                    },
                 ],
             },
         },
@@ -1045,6 +1181,7 @@ def gcp_monitor(request):
     mon_usage: dict[str, float] = {}
     vm_uptime_by_id: dict[str, float] = {}
     vm_egress_by_id: dict[str, float] = {}
+    vm_meta_by_id: dict[str, dict[str, Any]] = {}
     inventory: dict[str, Any] | None = None
 
     if BILLING_BQ_TABLE:
@@ -1059,7 +1196,7 @@ def gcp_monitor(request):
                 warnings.append(f"BigQuery 查询失败: {type(exc).__name__}")
 
             try:
-                mon_usage, vm_uptime_by_id, vm_egress_by_id, mon_warn = mon_fut.result(timeout=20)
+                mon_usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, mon_warn = mon_fut.result(timeout=20)
                 warnings.extend(mon_warn)
             except Exception as exc:
                 warnings.append(f"Cloud Monitoring 查询超时: {type(exc).__name__}")
@@ -1076,7 +1213,7 @@ def gcp_monitor(request):
             inv_fut = pool.submit(_query_compute_inventory)
 
             try:
-                mon_usage, vm_uptime_by_id, vm_egress_by_id, mon_warn = mon_fut.result(timeout=20)
+                mon_usage, vm_uptime_by_id, vm_egress_by_id, vm_meta_by_id, mon_warn = mon_fut.result(timeout=20)
                 warnings.extend(mon_warn)
             except Exception as exc:
                 warnings.append(f"Cloud Monitoring 查询超时: {type(exc).__name__}")
@@ -1106,7 +1243,7 @@ def gcp_monitor(request):
         }
     else:
         payload = _build_monitoring_estimate(
-            month, mon_usage, vm_uptime_by_id, vm_egress_by_id, inventory, warnings
+            month, mon_usage, vm_uptime_by_id, vm_egress_by_id, inventory, warnings, vm_meta_by_id=vm_meta_by_id
         )
 
     _cache_set(month, payload, CACHE_TTL_SECONDS)

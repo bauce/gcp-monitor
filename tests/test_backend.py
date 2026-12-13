@@ -174,7 +174,7 @@ class BackendTests(unittest.TestCase):
             patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
             patch.object(backend, "CACHE_TTL_SECONDS", 600),
             patch.object(backend, "_query_bigquery", return_value=fake_bq) as m_bq,
-            patch.object(backend, "_query_monitoring", return_value=({}, {}, {}, [])) as m_mon,
+            patch.object(backend, "_query_monitoring", return_value=({}, {}, {}, {}, [])) as m_mon,
             patch.object(backend, "_query_compute_inventory") as m_inv,
         ):
             body1, status1, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
@@ -193,6 +193,66 @@ class BackendTests(unittest.TestCase):
             _, status3, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12", "refresh": "1"}))
             self.assertEqual(status3, 200)
             self.assertEqual(m_bq.call_count, 2)
+
+    def test_deleted_vms_billed_from_monitoring_when_missing_from_inventory(self):
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        inventory = {"instances": [], "disks": [], "unused_static_ips": 0}
+        mon_u = {"gce_uptime_total": 300.0}
+        vm_uptime_by_id = {
+            "del-free": 200.0,
+            "del-paid": 100.0,
+            "del-exact": 50.0,
+        }
+        vm_meta_by_id = {
+            "del-free": {"id": "del-free", "name": "temp-free", "region": "us-central1", "reserved_cores": 0.25},
+            "del-paid": {"id": "del-paid", "name": "temp-std", "region": "asia-east1", "reserved_cores": 2.0},
+            "del-exact": {"id": "del-exact", "name": "temp-n2", "region": "us-west1", "machine_type": "n2-standard-2"},
+        }
+        payload = backend._build_monitoring_estimate(
+            "2026-12", mon_u, vm_uptime_by_id, {}, inventory, [], vm_meta_by_id=vm_meta_by_id, now=now
+        )
+        svc_map = {s["service"]: s for s in payload["services"]}
+        ce = svc_map["Compute Engine (公开价估算)"]
+        sku_map = {s["sku"]: s for s in ce["skus"]}
+
+        self.assertIn("temp-free (已删除 · 约 e2-micro · us-central1)", sku_map)
+        self.assertEqual(sku_map["temp-free (已删除 · 约 e2-micro · us-central1)"]["net"], 0.0)
+
+        self.assertIn("temp-std (已删除 · 约 e2-standard-2 · asia-east1)", sku_map)
+        self.assertGreater(sku_map["temp-std (已删除 · 约 e2-standard-2 · asia-east1)"]["net"], 7.0)
+
+        self.assertIn("temp-n2 (已删除 · n2-standard-2 · us-west1)", sku_map)
+        self.assertAlmostEqual(sku_map["temp-n2 (已删除 · n2-standard-2 · us-west1)"]["net"], round(50.0 * 0.0971, 2), places=2)
+
+        self.assertIn("3 台已删除", ce["usage_summary"])
+        self.assertTrue(any("已删除实例" in w for w in payload["meta"]["warnings"]))
+        self.assertGreater(payload["summary"]["net_cost"], 10.0)
+
+    def test_deleted_vm_same_name_as_recreated_live_vm_not_skipped(self):
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        inventory = {
+            "instances": [
+                {
+                    "id": "live-2", "name": "worker", "region": "us-central1",
+                    "machine_type": "e2-micro", "status": "RUNNING",
+                    "is_spot": False, "has_ext_ip": False, "network_tier": "STANDARD",
+                }
+            ],
+            "disks": [],
+            "unused_static_ips": 0,
+        }
+        vm_uptime_by_id = {"live-2": 40.0, "old-1": 100.0}
+        vm_meta_by_id = {
+            "live-2": {"id": "live-2", "name": "worker", "region": "us-central1", "reserved_cores": 0.25},
+            "old-1": {"id": "old-1", "name": "worker", "region": "asia-east1", "reserved_cores": 2.0},
+        }
+        payload = backend._build_monitoring_estimate(
+            "2026-12", {"gce_uptime_total": 140.0}, vm_uptime_by_id, {}, inventory, [], vm_meta_by_id=vm_meta_by_id, now=now
+        )
+        ce = next(s for s in payload["services"] if s["service"] == "Compute Engine (公开价估算)")
+        self.assertEqual(len(ce["skus"]), 2)
+        self.assertIn("1 台存活 · 1 台已删除", ce["usage_summary"])
+        self.assertGreater(payload["summary"]["net_cost"], 7.0)
 
 
 if __name__ == "__main__":
