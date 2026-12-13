@@ -586,10 +586,13 @@ def _query_deleted_vm_audit_configs(
         f'logName="projects/{GCP_PROJECT_ID}/logs/cloudaudit.googleapis.com%2Factivity"',
         'protoPayload.methodName=~"compute\\.instances\\.insert$"',
     ]
-    targets = [f'resource.labels.instance_id="{i}"' for i in clean_ids] + [
-        f'protoPayload.request.name="{n}"' for n in clean_names
-    ]
-    if 0 < len(targets) <= 20:
+    targets: list[str] = []
+    for i in clean_ids:
+        targets.append(f'resource.labels.instance_id="{i}"')
+        targets.append(f'protoPayload.response.targetId="{i}"')
+    for n in clean_names:
+        targets.append(f'protoPayload.request.name="{n}"')
+    if 0 < len(targets) <= 30:
         filters.append("(" + " OR ".join(targets) + ")")
 
     body = {
@@ -1104,21 +1107,42 @@ def _query_monitoring(month: str) -> dict[str, Any]:
             aligner = monitoring_v3.Aggregation.Aligner.ALIGN_MAX
         else:
             aligner = monitoring_v3.Aggregation.Aligner.ALIGN_SUM
-        agg = monitoring_v3.Aggregation(
-            {
-                "alignment_period": {"seconds": 86400},
-                "per_series_aligner": aligner,
-            }
-        )
-        series = client.list_time_series(
-            request={
-                "name": f"projects/{GCP_PROJECT_ID}",
-                "filter": f'metric.type = "{metric}"',
-                "interval": interval,
-                "aggregation": agg,
-                "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
-            }
-        )
+        base_agg_dict: dict[str, Any] = {
+            "alignment_period": {"seconds": 86400},
+            "per_series_aligner": aligner,
+        }
+        agg_dict = dict(base_agg_dict)
+        # Cloud Monitoring 默认不返回 metadata.system_labels.machine_type，必须在 group_by_fields 中显式声明才会填充
+        if key == "gce_uptime_total":
+            agg_dict["cross_series_reducer"] = monitoring_v3.Aggregation.Reducer.REDUCE_SUM
+            agg_dict["group_by_fields"] = [
+                "resource.label.instance_id",
+                "resource.label.zone",
+                "metric.label.instance_name",
+                "metadata.system_labels.machine_type",
+            ]
+        try:
+            series = list(client.list_time_series(
+                request={
+                    "name": f"projects/{GCP_PROJECT_ID}",
+                    "filter": f'metric.type = "{metric}"',
+                    "interval": interval,
+                    "aggregation": monitoring_v3.Aggregation(agg_dict),
+                    "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
+                }
+            ))
+        except Exception:
+            if key != "gce_uptime_total":
+                raise
+            series = client.list_time_series(
+                request={
+                    "name": f"projects/{GCP_PROJECT_ID}",
+                    "filter": f'metric.type = "{metric}"',
+                    "interval": interval,
+                    "aggregation": monitoring_v3.Aggregation(base_agg_dict),
+                    "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
+                }
+            )
         total = 0.0
         per_vm: dict[str, float] = {}
         per_vm_meta: dict[str, dict[str, Any]] = {}

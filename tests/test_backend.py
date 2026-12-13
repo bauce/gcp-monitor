@@ -691,6 +691,38 @@ class BackendTests(unittest.TestCase):
             ft_map = {x["key"]: x for x in json.loads(body)["free_tier"]}
             self.assertEqual(ft_map["gce_e2_micro"]["used"], 120.5)
 
+    def test_deleted_e2_micro_counted_with_live_e2_micro_when_system_label_present(self):
+        now = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
+        inventory = {
+            "instances": [
+                {
+                    "id": "new-vm-2", "name": "micro-new", "region": "us-central1",
+                    "machine_type": "e2-micro", "status": "RUNNING",
+                    "is_spot": False, "has_ext_ip": True, "network_tier": "STANDARD",
+                }
+            ],
+            "disks": [],
+            "unused_static_ips": 0,
+        }
+        vm_uptime_by_id = {"old-vm-1": 210.0, "new-vm-2": 5.5}
+        # 即使 reserved_cores=2.0（e2-micro 的 2 个可突发 vCPU）且未查到审计日志，只要 Monitoring 返回 machine_type 就能准确累加
+        vm_meta_by_id = {
+            "old-vm-1": {
+                "id": "old-vm-1", "name": "micro-old", "zone": "us-west1-b", "region": "us-west1",
+                "machine_type": "e2-micro", "reserved_cores": 2.0,
+            },
+            "new-vm-2": {
+                "id": "new-vm-2", "name": "micro-new", "zone": "us-central1-a", "region": "us-central1",
+                "machine_type": "e2-micro", "reserved_cores": 2.0,
+            },
+        }
+        payload = backend._build_monitoring_estimate(
+            "2026-12", {"gce_uptime_total": 215.5}, vm_uptime_by_id, {}, inventory, [],
+            vm_meta_by_id=vm_meta_by_id, deleted_vm_audit=None, now=now,
+        )
+        ft_map = {x["key"]: x for x in payload["free_tier"]}
+        self.assertEqual(ft_map["gce_e2_micro"]["used"], 215.5)
+
 
 if __name__ == "__main__":
     unittest.main()
