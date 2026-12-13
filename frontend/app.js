@@ -13,6 +13,10 @@
     deferredPrompt: null,
   };
 
+  let currentAbortController = null;
+  let latestRequestSeq = 0;
+  let lastFocusedEl = null;
+
   function getCurrentMonth() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
@@ -40,9 +44,14 @@
     applyTheme(state.settings.theme);
   }
 
+  function getCacheKey(month) {
+    const scope = (state.settings.apiBaseUrl || "").trim().replace(/\/+$/, "") || "same-origin";
+    return `${CACHE_PREFIX}${scope}_${month}`;
+  }
+
   function loadCachedOverview(month) {
     try {
-      const raw = localStorage.getItem(`${CACHE_PREFIX}${month}`);
+      const raw = localStorage.getItem(getCacheKey(month));
       return raw ? JSON.parse(raw) : null;
     } catch (_) {
       return null;
@@ -51,7 +60,7 @@
 
   function saveCachedOverview(month, data) {
     try {
-      localStorage.setItem(`${CACHE_PREFIX}${month}`, JSON.stringify(data));
+      localStorage.setItem(getCacheKey(month), JSON.stringify(data));
     } catch (_) {}
   }
 
@@ -274,55 +283,97 @@
 
   async function fetchOverview(forceRefresh = false) {
     const refreshBtn = document.getElementById("refreshBtn");
-    refreshBtn.disabled = true;
+    const targetMonth = state.month;
+    const seq = ++latestRequestSeq;
 
-    // 优先秒开本地缓存，后台静默同步最新数据
+    if (currentAbortController) {
+      currentAbortController.abort();
+    }
+    const controller = new AbortController();
+    currentAbortController = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 25000);
+
+    refreshBtn.disabled = true;
+    refreshBtn.classList.add("is-loading");
+
+    // 优先秒开当前月份本地缓存，后台静默同步最新数据
     if (!forceRefresh && !state.settings.demoMode) {
-      const cached = loadCachedOverview(state.month);
+      const cached = loadCachedOverview(targetMonth);
       if (cached) {
         state.data = cached;
         renderAll();
+      } else if (state.data && state.data.meta?.billing_period !== targetMonth) {
+        state.data = null;
       }
     }
 
     try {
       if (state.settings.demoMode) {
-        state.data = buildLocalFallbackDemo(state.month);
+        state.data = buildLocalFallbackDemo(targetMonth);
         renderAll();
         return;
       }
 
-      const qs = new URLSearchParams({ month: state.month });
+      const qs = new URLSearchParams({ month: targetMonth });
       if (forceRefresh) qs.set("refresh", "1");
       const url = buildApiUrl(`/api/overview?${qs.toString()}`);
 
-      const res = await fetch(url, { headers: buildHeaders() });
+      const res = await fetch(url, {
+        headers: buildHeaders(),
+        signal: controller.signal,
+      });
+      if (seq !== latestRequestSeq) return;
+
       if (!res.ok) {
         const text = await res.text();
         throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`);
       }
       const data = await res.json();
+      if (seq !== latestRequestSeq) return;
+
       state.data = data;
-      saveCachedOverview(state.month, data);
+      saveCachedOverview(targetMonth, data);
       renderAll();
     } catch (err) {
-      if (state.data && state.data.meta?.data_source !== "demo") {
-        // 已有缓存数据时保留展示，只提示刷新失败
-        const copy = { ...state.data, meta: { ...state.data.meta, warnings: [`刷新失败 (${err.message})，当前显示上次缓存数据。`] } };
-        state.data = copy;
+      if (err?.name === "AbortError" && !timedOut) {
+        return;
+      }
+      if (seq !== latestRequestSeq) return;
+
+      const errMsg = timedOut ? "请求超时 (25s)" : err.message;
+      const existingSameMonth =
+        state.data &&
+        state.data.meta?.data_source !== "demo" &&
+        state.data.meta?.billing_period === targetMonth;
+      if (existingSameMonth) {
+        state.data = {
+          ...state.data,
+          meta: {
+            ...state.data.meta,
+            warnings: [`刷新失败 (${errMsg})，当前显示上次缓存数据。`],
+          },
+        };
         renderAll();
         return;
       }
-      const fallback = buildLocalFallbackDemo(state.month);
+      const fallback = buildLocalFallbackDemo(targetMonth);
       if (state.settings.apiBaseUrl) {
         fallback.meta.warnings = [
-          `无法连接后端 (${err.message})，当前临时展示演示数据。请检查 Cloud Run 地址、CORS 与 API Key。`,
+          `无法连接后端 (${errMsg})，当前临时展示演示数据。请检查 Cloud Run 地址、CORS 与 API Key。`,
         ];
       }
       state.data = fallback;
       renderAll();
     } finally {
-      refreshBtn.disabled = false;
+      clearTimeout(timeoutId);
+      if (seq === latestRequestSeq) {
+        refreshBtn.disabled = false;
+        refreshBtn.classList.remove("is-loading");
+      }
     }
   }
 
@@ -349,13 +400,17 @@
     if (warnings.length > 0) {
       bannerBox.classList.remove("hidden");
       bannerBox.innerHTML = warnings
-        .map(
-          (w) => `
+        .map((w) => {
+          const needsConfig = /演示|无法连接|刷新失败|API Key|未配置/i.test(w);
+          const actionBtn = needsConfig
+            ? `<button type="button" class="link-btn" data-action="open-settings">配置后端</button>`
+            : "";
+          return `
           <div class="banner">
             <span>${escapeHtml(w)}</span>
-            <button class="link-btn" onclick="window.__openSettings()">配置后端</button>
-          </div>`
-        )
+            ${actionBtn}
+          </div>`;
+        })
         .join("");
     } else {
       bannerBox.classList.add("hidden");
@@ -425,17 +480,20 @@
     const bars = rows.map((r, i) => {
       const centerX = padL + i * slotW + slotW / 2;
       const x = centerX - barW / 2;
-      const grossH = (r.gross / maxVal) * chartH;
-      const netH = (Math.max(0, r.net) / maxVal) * chartH;
+      const grossH = (Math.max(0, r.gross) / maxVal) * chartH;
+      const netVal = Math.max(0, r.net);
+      const netH = (netVal / maxVal) * chartH;
       const grossY = padT + chartH - grossH;
       const netY = padT + chartH - netH;
+      const creditH = Math.max(0, grossH - netH);
       const dayLabel = r.date.slice(8);
       const showLabel = rows.length <= 20 || i % 2 === 0 || i === rows.length - 1;
 
       return `
         <g class="chart-bar-group" data-idx="${i}" style="cursor:pointer">
-          <rect x="${x}" y="${grossY}" width="${barW}" height="${Math.max(2, grossH)}" rx="4" fill="#64748b" fill-opacity="0.45"/>
-          <rect x="${x}" y="${netY}" width="${barW}" height="${Math.max(2, netH)}" rx="4" fill="var(--primary)"/>
+          <rect x="${x}" y="${grossY}" width="${barW}" height="${Math.max(2, grossH)}" rx="4" fill="#64748b" fill-opacity="0.35"/>
+          ${creditH > 0.5 ? `<rect x="${x}" y="${grossY}" width="${barW}" height="${creditH}" rx="4" fill="var(--accent)" fill-opacity="0.72"/>` : ""}
+          ${netH > 0 ? `<rect x="${x}" y="${netY}" width="${barW}" height="${Math.max(2, netH)}" rx="4" fill="var(--primary)"/>` : ""}
           ${showLabel ? `<text x="${centerX}" y="${totalH - 8}" text-anchor="middle" fill="currentColor" fill-opacity="0.65" font-size="11">${dayLabel}</text>` : ""}
         </g>
       `;
@@ -591,7 +649,7 @@
       .map(
         (svc, idx) => `
         <div class="service-item ${idx === 0 ? "open" : ""}">
-          <button class="service-summary" type="button">
+          <button class="service-summary" type="button" aria-expanded="${idx === 0 ? "true" : "false"}">
             <div>
               <div class="service-title">${escapeHtml(svc.service)}</div>
               <div class="service-sub">${escapeHtml(svc.usage_summary || "")}</div>
@@ -636,7 +694,9 @@
 
     el.querySelectorAll(".service-summary").forEach((btn) => {
       btn.addEventListener("click", () => {
-        btn.closest(".service-item").classList.toggle("open");
+        const item = btn.closest(".service-item");
+        const isOpen = item.classList.toggle("open");
+        btn.setAttribute("aria-expanded", String(isOpen));
       });
     });
   }
@@ -665,6 +725,7 @@
   }
 
   function openSettings() {
+    lastFocusedEl = document.activeElement;
     document.getElementById("apiBaseUrlInput").value = state.settings.apiBaseUrl || "";
     document.getElementById("apiKeyInput").value = state.settings.apiKey || "";
     document.getElementById("demoModeInput").checked = Boolean(state.settings.demoMode);
@@ -672,10 +733,17 @@
     resEl.classList.add("hidden");
     resEl.textContent = "";
     document.getElementById("settingsModal").classList.remove("hidden");
+    document.getElementById("apiBaseUrlInput").focus();
   }
 
   function closeSettings() {
-    document.getElementById("settingsModal").classList.add("hidden");
+    const modal = document.getElementById("settingsModal");
+    if (modal.classList.contains("hidden")) return;
+    modal.classList.add("hidden");
+    if (lastFocusedEl && typeof lastFocusedEl.focus === "function") {
+      lastFocusedEl.focus();
+      lastFocusedEl = null;
+    }
   }
 
   async function testConnection() {
@@ -688,16 +756,30 @@
     resEl.textContent = "正在连接 Cloud Run 后端...";
     resEl.classList.remove("hidden");
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+
     try {
       const headers = key ? { "X-API-Key": key } : {};
-      const r = await fetch(url, { headers });
+      const r = await fetch(url, { headers, signal: controller.signal });
+      if (r.status === 401) {
+        throw new Error("API Key 无效 (HTTP 401)");
+      }
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const json = await r.json();
+      if (json.auth_enabled && json.authenticated === false) {
+        resEl.className = "test-result warn";
+        resEl.textContent = "后端已连通，但已开启鉴权，请填写正确的 API Key 后重试。";
+        return;
+      }
       resEl.className = "test-result ok";
       resEl.textContent = `连接成功！项目：${json.project_id || "未设置"} · BigQuery 账单：${json.bigquery_configured ? "已配置" : "未配置"}`;
     } catch (err) {
       resEl.className = "test-result err";
-      resEl.textContent = `连接失败：${err.message}`;
+      const msg = err?.name === "AbortError" ? "连接超时 (10s)" : err.message;
+      resEl.textContent = `连接失败：${msg}`;
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 
@@ -721,7 +803,6 @@
   }
 
   function init() {
-    window.__openSettings = openSettings;
     applyTheme(state.settings.theme);
 
     const monthPicker = document.getElementById("monthPicker");
@@ -730,6 +811,12 @@
       if (monthPicker.value) {
         state.month = monthPicker.value;
         fetchOverview(false);
+      }
+    });
+
+    document.getElementById("bannerContainer").addEventListener("click", (e) => {
+      if (e.target.closest('[data-action="open-settings"]')) {
+        openSettings();
       }
     });
 
@@ -750,6 +837,12 @@
 
     document.querySelectorAll('[data-close="modal"]').forEach((el) => {
       el.addEventListener("click", closeSettings);
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        closeSettings();
+      }
     });
 
     document.getElementById("testConnBtn").addEventListener("click", testConnection);

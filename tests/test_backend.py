@@ -1,0 +1,199 @@
+from __future__ import annotations
+
+import json
+import sys
+import types
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "backend"))
+
+# 允许在未安装 Cloud Functions 框架的本地环境中直接导入 backend/main.py
+if "functions_framework" not in sys.modules:
+    stub = types.ModuleType("functions_framework")
+    stub.http = lambda fn: fn
+    sys.modules["functions_framework"] = stub
+
+import main as backend  # noqa: E402
+
+
+class FakeRequest:
+    def __init__(self, path="/api/overview", method="GET", headers=None, args=None):
+        self.path = path
+        self.method = method
+        self.headers = headers or {}
+        self.args = args or {}
+
+
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        with backend._CACHE_LOCK:
+            backend._CACHE.clear()
+
+    def test_cors_headers_strict_allowlist_and_vary(self):
+        with patch.object(backend, "CORS_ORIGINS", "https://a.example, https://b.example"):
+            allowed_req = FakeRequest(headers={"Origin": "https://b.example"})
+            h_ok = backend._cors_headers(allowed_req)
+            self.assertEqual(h_ok["Access-Control-Allow-Origin"], "https://b.example")
+            self.assertEqual(h_ok["Vary"], "Origin")
+
+            disallowed_req = FakeRequest(headers={"Origin": "https://evil.example"})
+            h_bad = backend._cors_headers(disallowed_req)
+            self.assertNotIn("Access-Control-Allow-Origin", h_bad)
+            self.assertEqual(h_bad["Vary"], "Origin")
+
+    def test_health_auth_modes(self):
+        with patch.object(backend, "API_KEY", "secret-123"), patch.object(backend, "GCP_PROJECT_ID", "demo-proj"):
+            # 无密钥：仅返回基础状态，不泄露 project_id
+            body, status, _ = backend.gcp_monitor(FakeRequest(path="/health"))
+            data = json.loads(body)
+            self.assertEqual(status, 200)
+            self.assertTrue(data["auth_enabled"])
+            self.assertFalse(data["authenticated"])
+            self.assertNotIn("project_id", data)
+
+            # 错误密钥：返回 401
+            body, status, _ = backend.gcp_monitor(FakeRequest(path="/health", headers={"X-API-Key": "wrong"}))
+            self.assertEqual(status, 401)
+
+            # 正确密钥：返回完整状态
+            body, status, _ = backend.gcp_monitor(FakeRequest(path="/health", headers={"Authorization": "Bearer secret-123"}))
+            data = json.loads(body)
+            self.assertEqual(status, 200)
+            self.assertTrue(data["authenticated"])
+            self.assertEqual(data["project_id"], "demo-proj")
+
+    def test_overview_rejects_invalid_auth_and_month(self):
+        with patch.object(backend, "API_KEY", "secret-123"):
+            _, status, _ = backend.gcp_monitor(FakeRequest(path="/api/overview"))
+            self.assertEqual(status, 401)
+
+            body, status, _ = backend.gcp_monitor(
+                FakeRequest(path="/api/overview", headers={"X-API-Key": "secret-123"}, args={"month": "2026-13"})
+            )
+            self.assertEqual(status, 400)
+            self.assertIn("month", json.loads(body)["error"])
+
+    def test_process_bigquery_rows_past_month_projection_and_e2_separation(self):
+        rows = [
+            SimpleNamespace(
+                d="2026-11-02", cur="USD", svc="Compute Engine",
+                sku="E2 Instance Core running in Americas", unit="hour",
+                amt=100.0, gross=3.0, cred=0.0, c_free=0.0, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2026-11-03", cur="USD", svc="Compute Engine",
+                sku="E2 Micro Instance Core running in Americas", unit="hour",
+                amt=200.0, gross=1.68, cred=-1.68, c_free=-1.68, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+        ]
+        now = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        res = backend._process_bigquery_rows(rows, "2026-11", now=now)
+        self.assertIsNotNone(res)
+        # 历史月份只有 2 天有账单，不应按 30/2=15 倍放大
+        self.assertEqual(res["summary"]["days_elapsed"], 30)
+        self.assertEqual(res["summary"]["projected_net"], 3.0)
+        # 仅 e2-micro 计入免费额度，普通 E2 Instance Core 不得误算
+        self.assertEqual(res["ft_usage"]["gce_e2_micro"], 200.0)
+
+    def test_monitoring_estimate_unclamped_free_tier_mixed_egress_cloud_run_and_logging(self):
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        inventory = {
+            "instances": [
+                {
+                    "id": "vm-1", "name": "free-vm", "region": "us-central1",
+                    "machine_type": "e2-micro", "status": "RUNNING",
+                    "is_spot": False, "has_ext_ip": True, "network_tier": "STANDARD",
+                },
+                {
+                    "id": "vm-2", "name": "extra-vm", "region": "us-central1",
+                    "machine_type": "e2-micro", "status": "RUNNING",
+                    "is_spot": False, "has_ext_ip": True, "network_tier": "PREMIUM",
+                },
+            ],
+            "disks": [
+                {"name": "d1", "region": "us-central1", "disk_type": "pd-standard", "size_gb": 50.0},
+            ],
+            "unused_static_ips": 1,
+        }
+        mon_u = {
+            "cloud_run_requests": 3_000_000.0,   # 超出 2M 免费额度 -> 应产生 $0.40 实付
+            "cloud_run_cpu": 180_000.0,
+            "gcs_storage": 2.0,
+            "gce_uptime_total": 900.0,
+            "network_egress_na": 15.0,
+            "cloud_logging": 60.0,             # 超出 50 GiB -> 应产生 $5.00 实付且进入 services
+        }
+        vm_uptime_by_id = {"vm-1": 450.0, "vm-2": 450.0}
+        vm_egress_by_id = {"vm-1": 5.0, "vm-2": 10.0}
+
+        payload = backend._build_monitoring_estimate(
+            "2026-12", mon_u, vm_uptime_by_id, vm_egress_by_id, inventory, [], now=now
+        )
+
+        ft_map = {item["key"]: item for item in payload["free_tier"]}
+        # e2-micro 总计 900 小时 > 744 小时，必须显示 >100% 且状态为 exceeded
+        self.assertEqual(ft_map["gce_e2_micro"]["used"], 900.0)
+        self.assertEqual(ft_map["gce_e2_micro"]["status"], "exceeded")
+        # 50 GiB pd-standard 在月中应保留未截断真实消耗（约 25 GiB-月）
+        self.assertGreater(ft_map["gce_pd"]["used"], 24.0)
+
+        # Standard 与 Premium 网卡出站流量应分别计费，Premium 10 GiB 超 1 GiB 应产生费用
+        svc_map = {s["service"]: s for s in payload["services"]}
+        net_skus = {s["sku"]: s for s in svc_map["Networking & IPv4 (公开价估算)"]["skus"]}
+        self.assertIn("VM 网卡出站 (Standard Tier · 含内网)", net_skus)
+        self.assertIn("VM 网卡出站 (Premium Tier · 含内网)", net_skus)
+        self.assertEqual(net_skus["VM 网卡出站 (Standard Tier · 含内网)"]["net"], 0.0)
+        self.assertAlmostEqual(net_skus["VM 网卡出站 (Premium Tier · 含内网)"]["net"], 1.08, places=2)
+
+        # Cloud Run SKU 明细 net 必须与汇总一致
+        cr_svc = svc_map["Cloud Run (公开价估算)"]
+        self.assertAlmostEqual(cr_svc["net"], 0.40, places=2)
+        self.assertAlmostEqual(sum(s["net"] for s in cr_svc["skus"]), cr_svc["net"], places=2)
+
+        # Cloud Logging 必须出现在 services 中，且所有服务总和与 summary 一致
+        self.assertIn("Cloud Logging (公开价估算)", svc_map)
+        self.assertAlmostEqual(svc_map["Cloud Logging (公开价估算)"]["net"], 5.00, places=2)
+        self.assertAlmostEqual(sum(s["gross"] for s in payload["services"]), payload["summary"]["gross_cost"], places=2)
+
+    def test_gcp_monitor_skips_inventory_when_bigquery_succeeds_and_caches(self):
+        fake_bq = {
+            "currency": "USD",
+            "summary": {"gross_cost": 1.0, "credits_total": -1.0, "net_cost": 0.0, "credits_breakdown": {}, "days_elapsed": 10, "days_in_month": 31, "projected_net": 0.0},
+            "daily_trend": [],
+            "services": [],
+            "categories": {},
+            "ft_usage": {},
+        }
+        with (
+            patch.object(backend, "API_KEY", ""),
+            patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
+            patch.object(backend, "CACHE_TTL_SECONDS", 600),
+            patch.object(backend, "_query_bigquery", return_value=fake_bq) as m_bq,
+            patch.object(backend, "_query_monitoring", return_value=({}, {}, {}, [])) as m_mon,
+            patch.object(backend, "_query_compute_inventory") as m_inv,
+        ):
+            body1, status1, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
+            self.assertEqual(status1, 200)
+            self.assertEqual(json.loads(body1)["meta"]["data_source"], "bigquery")
+            m_inv.assert_not_called()
+            self.assertEqual(m_bq.call_count, 1)
+            self.assertEqual(m_mon.call_count, 1)
+
+            # 命中缓存，不重复查询
+            _, status2, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
+            self.assertEqual(status2, 200)
+            self.assertEqual(m_bq.call_count, 1)
+
+            # refresh=1 绕过缓存
+            _, status3, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12", "refresh": "1"}))
+            self.assertEqual(status3, 200)
+            self.assertEqual(m_bq.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -31,7 +31,11 @@ gcp_monitor/
    - `GCP_PROJECT_ID`：你的 GCP 项目 ID
    - `BILLING_BQ_TABLE`：BigQuery 账单表名（可先留空，仅看实时用量）
    - `API_KEY`：你自己定的一串访问密码
-   - `CORS_ORIGINS`：先填 `*`（上线后可改为你的静态网站域名）
+   - `CORS_ORIGINS`：先填 `*`（上线后可改为你的静态网站域名，多域名用英文逗号分隔）
+   - 可选环境变量：
+     - `CACHE_TTL_SECONDS`：后端内存缓存秒数，默认 `600`（设为 `0` 可禁用缓存）
+     - `FILTER_BY_PROJECT`：是否仅统计当前 `GCP_PROJECT_ID` 的 BigQuery 账单，默认 `false`
+     - `DEFAULT_CURRENCY`：默认展示币种，默认 `USD`
 5. 点击创建即可得到一个 `https://...run.app` 地址。
 
 ### 方式 B：命令行一条命令部署
@@ -48,7 +52,7 @@ gcloud run deploy gcp-monitor-fn \
   --set-env-vars "GCP_PROJECT_ID=你的项目ID,BILLING_BQ_TABLE=项目ID.数据集.gcp_billing_export_v1_XXXXXX,API_KEY=你的密钥,CORS_ORIGINS=*"
 ```
 
-> 权限提示：确保该函数使用的服务账号具备三个只读角色：`roles/bigquery.dataViewer`、`roles/bigquery.jobUser`、`roles/monitoring.viewer`。
+> 权限提示：确保该函数使用的服务账号具备三个核心只读角色：`roles/bigquery.dataViewer`、`roles/bigquery.jobUser`、`roles/monitoring.viewer`。如需在 BigQuery 同步前读取真实 VM 机型、磁盘类型与外部 IPv4 进行精确估算，可额外授予 `roles/compute.viewer`。
 
 ---
 
@@ -57,3 +61,11 @@ gcloud run deploy gcp-monitor-fn \
 把 `frontend/` 目录直接托管到 Cloudflare Pages、GitHub Pages、Vercel 或任意静态空间：
 - 打开网页 → 点击右上角 **「设置」** → 填入 Cloud Run 函数地址与 `API_KEY` → 保存即可。
 - 也可以把地址直接写进 `frontend/app.js` 顶部的 `DEFAULT_API_URL` 后再上传。
+
+---
+
+## 本地测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```

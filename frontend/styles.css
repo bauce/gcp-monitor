@@ -174,6 +174,21 @@ html, body {
   transform: scale(0.98);
 }
 
+.btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn-icon.is-loading svg {
+  animation: gcp-spin 0.8s linear infinite;
+}
+
+@keyframes gcp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .btn-icon {
   padding: 8px;
   width: 36px;
@@ -660,6 +675,8 @@ html, body {
   border-top: 1px solid var(--border);
   padding: 10px 14px 14px;
   display: none;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .service-item.open .sku-drawer {
@@ -668,6 +685,7 @@ html, body {
 
 .sku-table {
   width: 100%;
+  min-width: 480px;
   border-collapse: collapse;
   font-size: 0.8rem;
 }
@@ -796,6 +814,11 @@ html, body {
 .test-result.err {
   background: var(--danger-soft);
   color: var(--danger);
+}
+
+.test-result.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .modal-actions {
