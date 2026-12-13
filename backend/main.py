@@ -27,6 +27,32 @@ TABLE_RE = re.compile(r"^[A-Za-z0-9_\-]+\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$")
 # 内存缓存：{month: (expire_ts, payload)}
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
+FREE_E2_REGIONS = {"us-west1", "us-central1", "us-east1"}
+
+# 公开参考单价（USD，以 us-central1 为基准，其他区域按系数微调）
+VM_HOURLY_USD = {
+    "e2-micro": 0.0084,
+    "e2-small": 0.0168,
+    "e2-medium": 0.0335,
+    "e2-standard-2": 0.0670,
+    "e2-standard-4": 0.1340,
+    "e2-standard-8": 0.2680,
+    "e2-highmem-2": 0.0904,
+    "e2-highcpu-2": 0.0495,
+    "n2-standard-2": 0.0971,
+    "n2-standard-4": 0.1942,
+    "f1-micro": 0.0076,
+    "g1-small": 0.0257,
+}
+
+DISK_MONTHLY_USD_PER_GIB = {
+    "pd-standard": 0.04,
+    "pd-balanced": 0.10,
+    "pd-ssd": 0.17,
+    "pd-extreme": 0.125,
+    "hyperdisk-balanced": 0.08,
+}
+
 ALWAYS_FREE_QUOTAS = [
     ("cloud_run_requests", "Cloud Run 请求数", "Cloud Run", 2_000_000, "次", "每月 200 万次免费请求"),
     ("cloud_run_cpu", "Cloud Run vCPU 时长", "Cloud Run", 180_000, "vCPU-秒", "每月 180,000 vCPU-秒（Tier 1）"),
@@ -34,13 +60,40 @@ ALWAYS_FREE_QUOTAS = [
     ("gcs_storage", "Cloud Storage 标准存储", "存储", 5.0, "GiB-月", "US 区域每月免费 5 GiB"),
     ("gcs_class_a", "Cloud Storage Class A", "存储", 5_000, "次", "写入/列举每月免费 5,000 次"),
     ("gcs_class_b", "Cloud Storage Class B", "存储", 50_000, "次", "读取/下载每月免费 50,000 次"),
-    ("gce_e2_micro", "Compute Engine e2-micro", "计算", 744.0, "小时", "US 区域每月 1 台免费（744 小时）"),
-    ("gce_pd", "Compute Engine 标准磁盘", "存储", 30.0, "GiB-月", "30 GiB 标准永久性磁盘（按月折算）"),
+    ("gce_e2_micro", "Compute Engine e2-micro", "计算", 744.0, "小时", "us-west1/us-central1/us-east1 每月 1 台免费"),
+    ("gce_pd", "Compute Engine 标准磁盘", "存储", 30.0, "GiB-月", "30 GiB pd-standard 免费（Balanced/SSD 不免费）"),
     ("network_egress_na", "标准层级出站流量 (Standard Tier)", "网络", 200.0, "GiB", "Standard Tier 每月每区域免费 200 GiB（Premium 为 1 GiB）"),
     ("artifact_registry", "Artifact Registry 存储", "存储", 0.5, "GiB", "每月 0.5 GiB 免费存储"),
     ("bigquery_queries", "BigQuery 查询扫描量", "数据", 1.0, "TiB", "每月 1 TiB 免费查询"),
     ("cloud_logging", "Cloud Logging 日志摄取", "运维", 50.0, "GiB", "每项目每月前 50 GiB 免费"),
 ]
+
+
+def _region_multiplier(region: str) -> float:
+    r = (region or "").lower()
+    if r in FREE_E2_REGIONS or r.startswith("us-"):
+        return 1.0
+    if r.startswith("europe-"):
+        return 1.10
+    if r.startswith("asia-east1") or r.startswith("asia-southeast1"):
+        return 1.12
+    if r.startswith("asia-northeast"):
+        return 1.22
+    if r.startswith("asia-"):
+        return 1.18
+    return 1.15
+
+
+def _vm_hourly_price(machine_type: str, region: str, is_spot: bool) -> float:
+    mt = (machine_type or "e2-micro").lower()
+    base = VM_HOURLY_USD.get(mt)
+    if base is None:
+        # 未知机型按 vCPU 数量粗估
+        m = re.search(r"-(\d+)$", mt)
+        vcpus = int(m.group(1)) if m else 2
+        base = vcpus * 0.0335
+    price = base * _region_multiplier(region)
+    return price * 0.30 if is_spot else price
 
 
 def _cors_headers(request) -> dict[str, str]:
@@ -71,6 +124,97 @@ def _classify(svc: str, sku: str = "") -> str:
     if any(w in s for w in ("compute engine", "kubernetes", "gke")):
         return "compute"
     return "other"
+
+
+def _query_compute_inventory() -> tuple[dict[str, Any] | None, list[str]]:
+    """通过 Compute Engine REST API 读取真实 VM 机型/区域/Spot/外部IPv4/网络层级与磁盘类型容量。"""
+    warnings: list[str] = []
+    if not GCP_PROJECT_ID:
+        return None, warnings
+
+    try:
+        import google.auth
+        from google.auth.transport.requests import AuthorizedSession
+
+        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/compute.readonly"])
+        session = AuthorizedSession(creds)
+    except Exception as exc:
+        return None, [f"Compute API 鉴权失败: {type(exc).__name__}"]
+
+    base = f"https://compute.googleapis.com/compute/v1/projects/{GCP_PROJECT_ID}/aggregated"
+
+    def _get(endpoint: str) -> dict[str, Any]:
+        r = session.get(f"{base}/{endpoint}", timeout=10)
+        if r.status_code == 403:
+            raise PermissionError("403")
+        r.raise_for_status()
+        return r.json()
+
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_inst = pool.submit(_get, "instances")
+            f_disk = pool.submit(_get, "disks")
+            f_addr = pool.submit(_get, "addresses")
+            inst_raw = f_inst.result(timeout=12)
+            disk_raw = f_disk.result(timeout=12)
+            addr_raw = f_addr.result(timeout=12)
+    except PermissionError:
+        return None, ["服务账号缺少 roles/compute.viewer 权限，无法读取 VM 机型/磁盘/IPv4 精确配置，已回退基础估算。"]
+    except Exception as exc:
+        return None, [f"读取 Compute 资源配置失败: {type(exc).__name__}"]
+
+    instances = []
+    for scope_data in (inst_raw.get("items") or {}).values():
+        for vm in scope_data.get("instances") or []:
+            zone = (vm.get("zone") or "").rsplit("/", 1)[-1]
+            region = "-".join(zone.split("-")[:-1]) if "-" in zone else zone
+            mtype = (vm.get("machineType") or "").rsplit("/", 1)[-1]
+            sched = vm.get("scheduling") or {}
+            is_spot = bool(sched.get("preemptible") or sched.get("provisioningModel") == "SPOT")
+
+            has_ext_ip = False
+            net_tier = "PREMIUM"
+            for nic in vm.get("networkInterfaces") or []:
+                for ac in nic.get("accessConfigs") or []:
+                    if ac.get("natIP") or ac.get("type") == "ONE_TO_ONE_NAT":
+                        has_ext_ip = True
+                        net_tier = (ac.get("networkTier") or "PREMIUM").upper()
+
+            instances.append({
+                "id": str(vm.get("id") or ""),
+                "name": vm.get("name") or "",
+                "region": region,
+                "machine_type": mtype,
+                "status": vm.get("status") or "",
+                "is_spot": is_spot,
+                "has_ext_ip": has_ext_ip,
+                "network_tier": net_tier,
+            })
+
+    disks = []
+    for scope_data in (disk_raw.get("items") or {}).values():
+        for d in scope_data.get("disks") or []:
+            zone = (d.get("zone") or "").rsplit("/", 1)[-1]
+            region = "-".join(zone.split("-")[:-1]) if "-" in zone else zone
+            dtype = (d.get("type") or "pd-standard").rsplit("/", 1)[-1]
+            disks.append({
+                "name": d.get("name") or "",
+                "region": region,
+                "disk_type": dtype,
+                "size_gb": float(d.get("sizeGb") or 0),
+            })
+
+    unused_static_ips = 0
+    for scope_data in (addr_raw.get("items") or {}).values():
+        for addr in scope_data.get("addresses") or []:
+            if addr.get("status") == "RESERVED" and addr.get("addressType", "EXTERNAL") == "EXTERNAL":
+                unused_static_ips += 1
+
+    return {
+        "instances": instances,
+        "disks": disks,
+        "unused_static_ips": unused_static_ips,
+    }, warnings
 
 
 def _query_bigquery(month: str) -> dict[str, Any] | None:
@@ -261,30 +405,31 @@ def _query_bigquery(month: str) -> dict[str, Any] | None:
     }
 
 
-def _query_monitoring(month: str) -> tuple[dict[str, float], list[str]]:
-    """使用服务端按天聚合（86400s）并行拉取 Cloud Monitoring 当月实时指标，速度提升 5~10 倍。"""
+def _query_monitoring(month: str) -> tuple[dict[str, float], dict[str, float], list[str]]:
+    """服务端按天聚合（86400s）并行拉取 Cloud Monitoring 实时指标，并保留按实例 ID 拆分的 uptime 小时数。"""
     usage: dict[str, float] = {}
+    vm_uptime_by_id: dict[str, float] = {}
     warnings: list[str] = []
     if not GCP_PROJECT_ID:
-        return usage, ["未配置 GCP_PROJECT_ID，跳过 Cloud Monitoring 查询。"]
+        return usage, vm_uptime_by_id, ["未配置 GCP_PROJECT_ID，跳过 Cloud Monitoring 查询。"]
 
     year, mon = map(int, month.split("-"))
     start = datetime(year, mon, 1, tzinfo=timezone.utc)
     end = min(datetime(year, mon, calendar.monthrange(year, mon)[1], 23, 59, 59, tzinfo=timezone.utc), datetime.now(timezone.utc))
     if start >= end:
-        return usage, warnings
+        return usage, vm_uptime_by_id, warnings
 
     try:
         from google.cloud import monitoring_v3
         client = monitoring_v3.MetricServiceClient()
     except Exception as exc:
-        return usage, [f"Cloud Monitoring 初始化失败: {exc}"]
+        return usage, vm_uptime_by_id, [f"Cloud Monitoring 初始化失败: {exc}"]
 
     specs = [
         ("cloud_run_requests", "run.googleapis.com/request_count", False, 1.0),
         ("cloud_run_cpu", "run.googleapis.com/container/billable_instance_time", False, 1.0),
         ("gcs_storage", "storage.googleapis.com/storage/total_bytes", True, 1.0 / (1024**3)),
-        ("gce_e2_micro", "compute.googleapis.com/instance/uptime", False, 1.0 / 3600.0),
+        ("gce_uptime_total", "compute.googleapis.com/instance/uptime", False, 1.0 / 3600.0),
         ("network_egress_na", "compute.googleapis.com/instance/network/sent_bytes_count", False, 1.0 / (1024**3)),
         ("cloud_logging", "logging.googleapis.com/billing/bytes_ingested", False, 1.0 / (1024**3)),
     ]
@@ -312,21 +457,28 @@ def _query_monitoring(month: str) -> tuple[dict[str, float], list[str]]:
             }
         )
         total = 0.0
+        per_vm: dict[str, float] = {}
         for ts in series:
             pts = ts.points[:1] if is_gauge else ts.points
-            for pt in pts:
-                total += float(pt.value.int64_value or pt.value.double_value or 0.0)
-        return key, round(total * factor, 3), None
+            s_val = sum(float(pt.value.int64_value or pt.value.double_value or 0.0) for pt in pts)
+            total += s_val
+            if key == "gce_uptime_total":
+                inst_id = str(ts.resource.labels.get("instance_id") or ts.metric.labels.get("instance_name") or "")
+                if inst_id:
+                    per_vm[inst_id] = per_vm.get(inst_id, 0.0) + round(s_val * factor, 2)
+        return key, round(total * factor, 3), per_vm
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         for spec, fut in [(s, pool.submit(_fetch_one, s)) for s in specs]:
             try:
-                k, val, _ = fut.result(timeout=15)
+                k, val, per_vm = fut.result(timeout=15)
                 usage[k] = val
+                if per_vm:
+                    vm_uptime_by_id.update(per_vm)
             except Exception as exc:
                 warnings.append(f"读取监控指标 {spec[1]} 失败: {type(exc).__name__}")
 
-    return usage, warnings
+    return usage, vm_uptime_by_id, warnings
 
 
 def _build_free_tier(bq_u: dict[str, float], mon_u: dict[str, float]) -> list[dict[str, Any]]:
@@ -339,74 +491,204 @@ def _build_free_tier(bq_u: dict[str, float], mon_u: dict[str, float]) -> list[di
     return items
 
 
-def _build_monitoring_estimate(month: str, mon_u: dict[str, float], free_tier: list[dict[str, Any]], warnings: list[str]) -> dict[str, Any]:
-    """当 BigQuery 尚无当月数据时，按 Cloud Monitoring 实时用量 + GCP 公开单价估算原价、免费抵扣与净费用。"""
+def _build_monitoring_estimate(
+    month: str,
+    mon_u: dict[str, float],
+    vm_uptime_by_id: dict[str, float],
+    inventory: dict[str, Any] | None,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """结合真实 Compute 资源配置（机型/区域/Spot/磁盘/外部IPv4/网络层级）+ 公开单价 + Cloud Monitoring 实时用量估算费用。"""
     now = datetime.now(timezone.utc)
     year, mon = map(int, month.split("-"))
     days_in_month = calendar.monthrange(year, mon)[1]
     days_elapsed = max(1, now.day if (year == now.year and mon == now.month) else days_in_month)
+    elapsed_hours = days_elapsed * 24.0
+    month_ratio = days_elapsed / float(days_in_month)
 
-    # 公开参考单价（USD）与免费额度
-    vm_h = mon_u.get("gce_e2_micro", 0.0)
-    vm_gross = round(vm_h * 0.0084, 2)
-    vm_cred = round(-min(vm_h, 744.0) * 0.0084, 2)
+    compute_skus: list[dict[str, Any]] = []
+    storage_skus: list[dict[str, Any]] = []
+    network_skus: list[dict[str, Any]] = []
 
+    vm_gross = vm_cred = 0.0
+    disk_gross = disk_cred = 0.0
+    ip_gross = ip_cred = 0.0
+    free_e2_hours_used = 0.0
+    free_pd_gib_mo_used = 0.0
+    has_standard_tier = False
+    has_premium_tier = False
+
+    if inventory:
+        free_e2_budget_h = 744.0
+        for vm in inventory["instances"]:
+            hrs = vm_uptime_by_id.get(vm["id"], vm_uptime_by_id.get(vm["name"], 0.0))
+            if hrs <= 0 and vm["status"] == "RUNNING":
+                hrs = elapsed_hours
+            rate = _vm_hourly_price(vm["machine_type"], vm["region"], vm["is_spot"])
+            g = round(hrs * rate, 2)
+            c = 0.0
+            if vm["machine_type"].lower() == "e2-micro" and not vm["is_spot"] and vm["region"] in FREE_E2_REGIONS:
+                covered_h = min(hrs, free_e2_budget_h)
+                free_e2_budget_h -= covered_h
+                free_e2_hours_used += covered_h
+                c = round(-covered_h * rate, 2)
+            vm_gross += g
+            vm_cred += c
+            tag = "Spot" if vm["is_spot"] else "标准"
+            compute_skus.append({
+                "sku": f"{vm['name']} ({vm['machine_type']} · {vm['region']} · {tag})",
+                "usage": round(hrs, 1), "unit": "小时",
+                "gross": g, "credits": c, "net": round(max(0.0, g + c), 2),
+            })
+
+            # 外部 IPv4 计费（不在 Always Free 内，标准 $0.005/h，Spot $0.0025/h）
+            if vm["has_ext_ip"]:
+                if vm["network_tier"] == "STANDARD":
+                    has_standard_tier = True
+                else:
+                    has_premium_tier = True
+                ip_rate = 0.0025 if vm["is_spot"] else 0.005
+                billable_ip_h = max(0.0, hrs - 1.0)  # 每月前 1 小时免费
+                ig = round(billable_ip_h * ip_rate, 2)
+                ip_gross += ig
+                network_skus.append({
+                    "sku": f"外部 IPv4 ({vm['name']} · {vm['network_tier']})",
+                    "usage": round(hrs, 1), "unit": "小时",
+                    "gross": ig, "credits": 0.0, "net": ig,
+                })
+
+        # 闲置静态 IP（$0.01/h）
+        if inventory["unused_static_ips"] > 0:
+            ug = round(inventory["unused_static_ips"] * elapsed_hours * 0.01, 2)
+            ip_gross += ug
+            network_skus.append({
+                "sku": f"未绑定闲置静态 IP ({inventory['unused_static_ips']} 个)",
+                "usage": round(inventory["unused_static_ips"] * elapsed_hours, 1), "unit": "小时",
+                "gross": ug, "credits": 0.0, "net": ug,
+            })
+
+        # 永久性磁盘（区分 pd-standard 30 GiB 免费 vs pd-balanced / pd-ssd 不免费）
+        free_pd_budget = 30.0 * month_ratio
+        for d in inventory["disks"]:
+            gib_mo = d["size_gb"] * month_ratio
+            base_rate = DISK_MONTHLY_USD_PER_GIB.get(d["disk_type"], 0.10) * _region_multiplier(d["region"])
+            dg = round(gib_mo * base_rate, 2)
+            dc = 0.0
+            if d["disk_type"] == "pd-standard" and d["region"] in FREE_E2_REGIONS:
+                covered = min(gib_mo, free_pd_budget)
+                free_pd_budget -= covered
+                free_pd_gib_mo_used += covered
+                dc = round(-covered * base_rate, 2)
+            disk_gross += dg
+            disk_cred += dc
+            storage_skus.append({
+                "sku": f"磁盘 {d['name']} ({d['disk_type']} {int(d['size_gb'])} GiB · {d['region']})",
+                "usage": round(gib_mo, 2), "unit": "GiB-月",
+                "gross": dg, "credits": dc, "net": round(max(0.0, dg + dc), 2),
+            })
+    else:
+        # 无 compute.viewer 权限时回退按总 uptime 粗估
+        vm_h = mon_u.get("gce_uptime_total", 0.0)
+        free_e2_hours_used = min(vm_h, 744.0)
+        vm_gross = round(vm_h * 0.0084, 2)
+        vm_cred = round(-free_e2_hours_used * 0.0084, 2)
+        compute_skus.append({
+            "sku": "VM Uptime (未授权读取机型，按 e2-micro 粗估)",
+            "usage": round(vm_h, 1), "unit": "小时",
+            "gross": vm_gross, "credits": vm_cred, "net": round(max(0.0, vm_gross + vm_cred), 2),
+        })
+
+    # 网络出站流量估算（按 VM 实际网络层级，默认按 Standard Tier 200 GiB）
+    use_premium = has_premium_tier and not has_standard_tier
     egress_gib = mon_u.get("network_egress_na", 0.0)
-    net_gross = round(egress_gib * 0.085, 2)
-    net_cred = round(-min(egress_gib, 200.0) * 0.085, 2)
+    egress_free_limit = 1.0 if use_premium else 200.0
+    egress_rate = 0.12 if use_premium else 0.085
+    egress_gross = round(egress_gib * egress_rate, 2)
+    egress_cred = round(-min(egress_gib, egress_free_limit) * egress_rate, 2)
+    network_skus.insert(0, {
+        "sku": f"VM 网卡出站 ({'Premium Tier' if use_premium else 'Standard Tier'} · 含内网)",
+        "usage": round(egress_gib, 2), "unit": "GiB",
+        "gross": egress_gross, "credits": egress_cred, "net": round(max(0.0, egress_gross + egress_cred), 2),
+    })
 
+    net_gross = round(egress_gross + ip_gross, 2)
+    net_cred = round(egress_cred + ip_cred, 2)
+
+    # Cloud Storage
     gcs_gib = mon_u.get("gcs_storage", 0.0)
-    gcs_gross = round(gcs_gib * 0.020 * (days_elapsed / days_in_month), 2)
-    gcs_cred = round(-min(gcs_gib, 5.0) * 0.020 * (days_elapsed / days_in_month), 2)
+    gcs_gross = round(gcs_gib * 0.020 * month_ratio, 2)
+    gcs_cred = round(-min(gcs_gib, 5.0) * 0.020 * month_ratio, 2)
+    if gcs_gib > 0:
+        storage_skus.append({
+            "sku": "Cloud Storage 标准存储 (估算)",
+            "usage": round(gcs_gib, 2), "unit": "GiB",
+            "gross": gcs_gross, "credits": gcs_cred, "net": round(max(0.0, gcs_gross + gcs_cred), 2),
+        })
 
+    total_storage_gross = round(disk_gross + gcs_gross, 2)
+    total_storage_cred = round(disk_cred + gcs_cred, 2)
+
+    # Cloud Run
     cr_req = mon_u.get("cloud_run_requests", 0.0)
     cr_cpu = mon_u.get("cloud_run_cpu", 0.0)
     cr_gross = round((cr_req / 1_000_000.0) * 0.40 + cr_cpu * 0.000024, 2)
     cr_cred = round(-(min(cr_req, 2_000_000.0) / 1_000_000.0) * 0.40 - min(cr_cpu, 180_000.0) * 0.000024, 2)
 
+    # Cloud Logging
     log_gib = mon_u.get("cloud_logging", 0.0)
     log_gross = round(log_gib * 0.50, 2)
     log_cred = round(-min(log_gib, 50.0) * 0.50, 2)
 
-    total_gross = round(vm_gross + net_gross + gcs_gross + cr_gross + log_gross, 2)
-    total_cred = round(vm_cred + net_cred + gcs_cred + cr_cred + log_cred, 2)
+    # 同步精确的免费额度用量（用真实 e2-micro 小时数和 pd-standard GiB-月）
+    mon_u_enriched = dict(mon_u)
+    mon_u_enriched["gce_e2_micro"] = round(free_e2_hours_used, 2)
+    mon_u_enriched["gce_pd"] = round(free_pd_gib_mo_used, 2)
+    free_tier = _build_free_tier({}, mon_u_enriched)
+
+    total_gross = round(vm_gross + net_gross + total_storage_gross + cr_gross + log_gross, 2)
+    total_cred = round(vm_cred + net_cred + total_storage_cred + cr_cred + log_cred, 2)
     total_net = round(max(0.0, total_gross + total_cred), 2)
 
     services = [
         {
-            "service": "Compute Engine (监控估算)",
+            "service": "Compute Engine (公开价估算)",
             "category": "compute",
-            "gross": vm_gross, "credits": vm_cred, "net": round(max(0.0, vm_gross + vm_cred), 2),
-            "usage_summary": f"实例运行 {vm_h:.1f} 小时（参考 e2-micro 单价）",
-            "skus": [{"sku": "Instance Uptime (Estimated)", "usage": round(vm_h, 2), "unit": "hours", "gross": vm_gross, "credits": vm_cred, "net": round(max(0.0, vm_gross + vm_cred), 2)}],
+            "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
+            "usage_summary": f"{len(inventory['instances'])} 台实例" if inventory else f"累计 {mon_u.get('gce_uptime_total', 0):.1f} 小时",
+            "skus": compute_skus,
         },
         {
-            "service": "Networking (监控估算)",
+            "service": "Networking & IPv4 (公开价估算)",
             "category": "network",
             "gross": net_gross, "credits": net_cred, "net": round(max(0.0, net_gross + net_cred), 2),
-            "usage_summary": f"网卡出站 {egress_gib:.2f} GiB（含内网，按 Standard Tier 估算）",
-            "skus": [{"sku": "VM Network Egress (Estimated)", "usage": round(egress_gib, 2), "unit": "GiB", "gross": net_gross, "credits": net_cred, "net": round(max(0.0, net_gross + net_cred), 2)}],
+            "usage_summary": f"出站 {egress_gib:.2f} GiB · IPv4 估算 ${ip_gross:.2f}",
+            "skus": network_skus,
         },
         {
-            "service": "Cloud Run (监控估算)",
+            "service": "Storage & Disk (公开价估算)",
+            "category": "storage",
+            "gross": total_storage_gross, "credits": total_storage_cred, "net": round(max(0.0, total_storage_gross + total_storage_cred), 2),
+            "usage_summary": f"{len(inventory['disks'])} 块磁盘 · GCS {gcs_gib:.2f} GiB" if inventory else f"GCS {gcs_gib:.2f} GiB",
+            "skus": storage_skus,
+        },
+        {
+            "service": "Cloud Run (公开价估算)",
             "category": "cloud_run",
             "gross": cr_gross, "credits": cr_cred, "net": round(max(0.0, cr_gross + cr_cred), 2),
             "usage_summary": f"{int(cr_req):,} 次请求 · {int(cr_cpu):,} 秒",
             "skus": [
-                {"sku": "Cloud Run Requests (Estimated)", "usage": int(cr_req), "unit": "requests", "gross": round((cr_req / 1_000_000.0) * 0.40, 2), "credits": round(-(min(cr_req, 2_000_000.0) / 1_000_000.0) * 0.40, 2), "net": 0.0},
-                {"sku": "Cloud Run Instance Time (Estimated)", "usage": int(cr_cpu), "unit": "s", "gross": round(cr_cpu * 0.000024, 2), "credits": round(-min(cr_cpu, 180_000.0) * 0.000024, 2), "net": 0.0},
+                {"sku": "Cloud Run Requests", "usage": int(cr_req), "unit": "requests", "gross": round((cr_req / 1_000_000.0) * 0.40, 2), "credits": round(-(min(cr_req, 2_000_000.0) / 1_000_000.0) * 0.40, 2), "net": 0.0},
+                {"sku": "Cloud Run Instance Time", "usage": int(cr_cpu), "unit": "s", "gross": round(cr_cpu * 0.000024, 2), "credits": round(-min(cr_cpu, 180_000.0) * 0.000024, 2), "net": 0.0},
             ],
-        },
-        {
-            "service": "Cloud Storage (监控估算)",
-            "category": "storage",
-            "gross": gcs_gross, "credits": gcs_cred, "net": round(max(0.0, gcs_gross + gcs_cred), 2),
-            "usage_summary": f"存储总量 {gcs_gib:.2f} GiB",
-            "skus": [{"sku": "GCS Total Bytes (Estimated)", "usage": round(gcs_gib, 2), "unit": "GiB", "gross": gcs_gross, "credits": gcs_cred, "net": round(max(0.0, gcs_gross + gcs_cred), 2)}],
         },
     ]
 
-    warnings.insert(0, "当前账期 BigQuery 暂未同步，以下为基于 Cloud Monitoring 实时用量与公开单价的估算费用；BigQuery 同步后将自动切回精确账单。")
+    note = (
+        "当前账期 BigQuery 暂未同步，以下已自动读取你的真实 VM 机型/区域/磁盘/外部 IPv4 并按 GCP 公开单价估算（不含个人赠金/试用金抵扣）；BigQuery 同步后自动切回精确账单。"
+        if inventory
+        else "当前账期 BigQuery 暂未同步，以下为基于 Cloud Monitoring 实时用量的估算费用；给服务账号加上 roles/compute.viewer 可自动精确读取机型、磁盘与外部 IPv4 费用。"
+    )
+    warnings.insert(0, note)
 
     return {
         "meta": {
@@ -430,12 +712,36 @@ def _build_monitoring_estimate(month: str, mon_u: dict[str, float], free_tier: l
             "projected_net": round((total_net / days_elapsed) * days_in_month, 2),
         },
         "daily_trend": [],
-        "services": [s for s in services if s["gross"] > 0 or s["usage_summary"]],
+        "services": services,
         "categories": {
-            "network": {"gross": net_gross, "credits": net_cred, "net": round(max(0.0, net_gross + net_cred), 2), "metrics": [{"label": "VM 网卡发送流量", "value": f"{egress_gib:.2f} GiB"}]},
-            "storage": {"gross": gcs_gross, "credits": gcs_cred, "net": round(max(0.0, gcs_gross + gcs_cred), 2), "metrics": [{"label": "GCS 存储总量", "value": f"{gcs_gib:.2f} GiB"}]},
-            "cloud_run": {"gross": cr_gross, "credits": cr_cred, "net": round(max(0.0, cr_gross + cr_cred), 2), "metrics": [{"label": "Cloud Run 请求数", "value": f"{int(cr_req):,} 次"}, {"label": "计费实例时长", "value": f"{int(cr_cpu):,} 秒"}]},
-            "compute": {"gross": vm_gross, "credits": vm_cred, "net": round(max(0.0, vm_gross + vm_cred), 2), "metrics": [{"label": "VM 实时运行时长", "value": f"{vm_h:.1f} 小时"}]},
+            "network": {
+                "gross": net_gross, "credits": net_cred, "net": round(max(0.0, net_gross + net_cred), 2),
+                "metrics": [
+                    {"label": "VM 网卡发送流量", "value": f"{egress_gib:.2f} GiB"},
+                    {"label": "外部 IPv4 费用估算", "value": f"${ip_gross:.2f}"},
+                ],
+            },
+            "storage": {
+                "gross": total_storage_gross, "credits": total_storage_cred, "net": round(max(0.0, total_storage_gross + total_storage_cred), 2),
+                "metrics": [
+                    {"label": "永久性磁盘总计", "value": f"{int(sum(d['size_gb'] for d in inventory['disks']))} GiB" if inventory else "需 compute.viewer"},
+                    {"label": "GCS 存储总量", "value": f"{gcs_gib:.2f} GiB"},
+                ],
+            },
+            "cloud_run": {
+                "gross": cr_gross, "credits": cr_cred, "net": round(max(0.0, cr_gross + cr_cred), 2),
+                "metrics": [
+                    {"label": "Cloud Run 请求数", "value": f"{int(cr_req):,} 次"},
+                    {"label": "计费实例时长", "value": f"{int(cr_cpu):,} 秒"},
+                ],
+            },
+            "compute": {
+                "gross": round(vm_gross, 2), "credits": round(vm_cred, 2), "net": round(max(0.0, vm_gross + vm_cred), 2),
+                "metrics": [
+                    {"label": "e2-micro 免费区时长", "value": f"{free_e2_hours_used:.1f} / 744 小时"},
+                    {"label": "实例总数", "value": f"{len(inventory['instances'])} 台" if inventory else "需 compute.viewer"},
+                ],
+            },
         },
         "free_tier": free_tier,
     }
@@ -443,7 +749,7 @@ def _build_monitoring_estimate(month: str, mon_u: dict[str, float], free_tier: l
 
 @functions_framework.http
 def gcp_monitor(request):
-    """Cloud Run Function 入口函数（并发查询 + 内存缓存 + 监控实时估算兜底）。"""
+    """Cloud Run Function 入口函数（并发查询 + 内存缓存 + 真实资源公开价估算兜底）。"""
     headers = _cors_headers(request)
 
     if request.method == "OPTIONS":
@@ -479,11 +785,13 @@ def gcp_monitor(request):
     warnings: list[str] = []
     bq_data = None
     mon_usage: dict[str, float] = {}
+    vm_uptime_by_id: dict[str, float] = {}
+    inventory: dict[str, Any] | None = None
 
-    # 并行执行 BigQuery（单条 SQL）与 Cloud Monitoring 查询
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:
         bq_fut = pool.submit(_query_bigquery, month) if BILLING_BQ_TABLE else None
         mon_fut = pool.submit(_query_monitoring, month)
+        inv_fut = pool.submit(_query_compute_inventory)
 
         if bq_fut is not None:
             try:
@@ -492,14 +800,20 @@ def gcp_monitor(request):
                 warnings.append(f"BigQuery 查询失败: {exc}")
 
         try:
-            mon_usage, mon_warn = mon_fut.result(timeout=20)
+            mon_usage, vm_uptime_by_id, mon_warn = mon_fut.result(timeout=20)
             warnings.extend(mon_warn)
         except Exception as exc:
             warnings.append(f"Cloud Monitoring 查询超时: {type(exc).__name__}")
 
-    free_tier = _build_free_tier((bq_data or {}).get("ft_usage", {}), mon_usage)
+        if not bq_data:
+            try:
+                inventory, inv_warn = inv_fut.result(timeout=15)
+                warnings.extend(inv_warn)
+            except Exception as exc:
+                warnings.append(f"Compute 资源配置读取超时: {type(exc).__name__}")
 
     if bq_data:
+        free_tier = _build_free_tier(bq_data.get("ft_usage", {}), mon_usage)
         payload = {
             "meta": {
                 "project_id": GCP_PROJECT_ID or "unknown",
@@ -516,7 +830,7 @@ def gcp_monitor(request):
             "free_tier": free_tier,
         }
     else:
-        payload = _build_monitoring_estimate(month, mon_usage, free_tier, warnings)
+        payload = _build_monitoring_estimate(month, mon_usage, vm_uptime_by_id, inventory, warnings)
 
     if CACHE_TTL_SECONDS > 0:
         _CACHE[month] = (time.time() + CACHE_TTL_SECONDS, payload)
