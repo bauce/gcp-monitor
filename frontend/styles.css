@@ -833,6 +833,38 @@ html, body {
   }
 }
 
+@media (max-width: 640px) {
+  .topbar {
+    position: relative;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .brand {
+    padding-right: 48px;
+  }
+  .topbar-actions {
+    width: 100%;
+    flex-wrap: nowrap;
+  }
+  .month-input {
+    flex: 1;
+    min-width: 0;
+  }
+  #settingsBtn {
+    position: absolute;
+    top: 2px;
+    right: 0;
+    width: 38px;
+    height: 38px;
+    padding: 0;
+    border-radius: 10px;
+  }
+  #settingsBtn .settings-label {
+    display: none;
+  }
+}
+
 @media (max-width: 540px) {
   .kpi-value {
     font-size: 1.35rem;

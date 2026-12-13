@@ -2,6 +2,7 @@
   // 可直接在此填入 Cloud Run 地址，留空则可在网页右上角「设置」中填写
   const DEFAULT_API_URL = "";
   const STORAGE_KEY = "gcp_monitor_settings_v1";
+  const CACHE_PREFIX = "gcp_monitor_cache_v1_";
 
   const state = {
     settings: loadSettings(),
@@ -39,6 +40,21 @@
     applyTheme(state.settings.theme);
   }
 
+  function loadCachedOverview(month) {
+    try {
+      const raw = localStorage.getItem(`${CACHE_PREFIX}${month}`);
+      return raw ? JSON.parse(raw) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveCachedOverview(month, data) {
+    try {
+      localStorage.setItem(`${CACHE_PREFIX}${month}`, JSON.stringify(data));
+    } catch (_) {}
+  }
+
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme === "light" ? "light" : "dark");
     const metaTheme = document.querySelector('meta[name="theme-color"]');
@@ -73,7 +89,6 @@
     return headers;
   }
 
-  // Built-in offline/preview demo generator if backend isn't reachable yet
   function buildLocalFallbackDemo(month) {
     const [y, m] = month.split("-").map(Number);
     const daysInMonth = new Date(y, m, 0).getDate();
@@ -128,7 +143,7 @@
         data_source: "demo",
         last_updated: now.toISOString(),
         warnings: [
-          "当前显示前端内置演示数据。点击右上角「设置」填入你的 Cloud Run 服务地址与 API Key 即可连接真实 GCP 数据。",
+          "当前显示前端内置演示数据。点击右上角「设置」填入你的 Cloud Run 函数地址与 API Key 即可连接真实 GCP 数据。",
         ],
       },
       summary: {
@@ -158,7 +173,7 @@
           skus: [
             { sku: "E2 Instance Core (e2-micro Always Free)", usage: elapsed * 24, unit: "h", gross: +(totalGross * 0.22).toFixed(2), credits: +(-totalGross * 0.22).toFixed(2), net: 0 },
             { sku: "Spot Preemptible E2 Core (Singapore)", usage: +(elapsed * 16).toFixed(1), unit: "vCPU-h", gross: +(totalGross * 0.15).toFixed(2), credits: +(totalCredits * 0.12).toFixed(2), net: +Math.max(0, totalGross * 0.15 + totalCredits * 0.12).toFixed(2) },
-            { sku: "Standard Persistent Disk", usage: 30, unit: "GiB-mo", gross: +(totalGross * 0.08).toFixed(2), credits: +(-totalGross * 0.08).toFixed(2), net: 0 },
+            { sku: "Storage PD Capacity", usage: +(30 * scale).toFixed(1), unit: "GiB-mo", gross: +(totalGross * 0.08).toFixed(2), credits: +(-totalGross * 0.08).toFixed(2), net: 0 },
           ],
         },
         {
@@ -167,9 +182,9 @@
           gross: +(totalGross * 0.25).toFixed(2),
           credits: +(totalCredits * 0.18).toFixed(2),
           net: +Math.max(0, totalGross * 0.25 + totalCredits * 0.18).toFixed(2),
-          usage_summary: `出站 ${(18.2 * scale).toFixed(2)} GiB · 静态 IP 1 个`,
+          usage_summary: `标准层级出站 ${(18.2 * scale).toFixed(2)} / 200 GiB`,
           skus: [
-            { sku: "Internet Egress via Standard Tier", usage: +(17.4 * scale).toFixed(2), unit: "GiB", gross: +(totalGross * 0.18).toFixed(2), credits: +(totalCredits * 0.12).toFixed(2), net: +Math.max(0, totalGross * 0.18 + totalCredits * 0.12).toFixed(2) },
+            { sku: "Internet Egress via Standard Tier", usage: +(18.2 * scale).toFixed(2), unit: "GiB", gross: +(totalGross * 0.18).toFixed(2), credits: +(-totalGross * 0.18).toFixed(2), net: 0 },
             { sku: "External IP Charge on Standard VM", usage: elapsed * 24, unit: "h", gross: +(totalGross * 0.07).toFixed(2), credits: +(totalCredits * 0.06).toFixed(2), net: +Math.max(0, totalGross * 0.07 + totalCredits * 0.06).toFixed(2) },
           ],
         },
@@ -205,8 +220,7 @@
           credits: +(totalCredits * 0.18).toFixed(2),
           net: +Math.max(0, totalGross * 0.25 + totalCredits * 0.18).toFixed(2),
           metrics: [
-            { label: "公网出站流量 (Egress)", value: `${(18.2 * scale).toFixed(2)} GiB` },
-            { label: "北美免费区出站", value: `${(0.86 * scale).toFixed(2)} / 1.0 GiB` },
+            { label: "Standard Tier 出站", value: `${(18.2 * scale).toFixed(2)} / 200 GiB` },
             { label: "静态外部 IP", value: "1 个" },
           ],
         },
@@ -216,7 +230,7 @@
           net: 0,
           metrics: [
             { label: "Cloud Storage 存储", value: "3.84 GiB" },
-            { label: "永久性磁盘 (PD)", value: "30.0 GiB" },
+            { label: "永久性磁盘 (PD)", value: `${(30 * scale).toFixed(1)} GiB-月` },
             { label: "Artifact Registry", value: "0.42 GiB" },
           ],
         },
@@ -249,8 +263,8 @@
         ft("gcs_class_a", "Cloud Storage Class A 操作", "存储", Math.round(1950 * scale), 5000, "次", "写入/列举每月免费 5,000 次"),
         ft("gcs_class_b", "Cloud Storage Class B 操作", "存储", Math.round(14200 * scale), 50000, "次", "读取/下载每月免费 50,000 次"),
         ft("gce_e2_micro", "Compute Engine e2-micro", "计算", elapsed * 24, 744, "小时", "US 区域每月 1 台免费"),
-        ft("gce_pd", "Compute Engine 标准磁盘", "存储", 30.0, 30.0, "GiB-月", "30 GiB 标准永久性磁盘"),
-        ft("network_egress_na", "北美出站流量 (Always Free)", "网络", +(0.86 * scale).toFixed(2), 1.0, "GiB", "每月 1 GiB（不含中国大陆与澳大利亚）"),
+        ft("gce_pd", "Compute Engine 标准磁盘", "存储", +(30.0 * scale).toFixed(1), 30.0, "GiB-月", "30 GiB 标准永久性磁盘（按月折算）"),
+        ft("network_egress_na", "标准层级出站流量 (Standard Tier)", "网络", +(18.2 * scale).toFixed(2), 200.0, "GiB", "Standard Tier 每月每区域免费 200 GiB（Premium 为 1 GiB）"),
         ft("artifact_registry", "Artifact Registry 镜像存储", "存储", 0.42, 0.5, "GiB", "每月 0.5 GiB 免费存储"),
         ft("bigquery_queries", "BigQuery 查询扫描量", "数据", +(0.12 * scale).toFixed(2), 1.0, "TiB", "每月 1 TiB 免费查询"),
         ft("cloud_logging", "Cloud Logging 日志摄取", "运维", +(6.4 * scale).toFixed(1), 50.0, "GiB", "每项目每月前 50 GiB 免费"),
@@ -258,12 +272,28 @@
     };
   }
 
-  async function fetchOverview() {
+  async function fetchOverview(forceRefresh = false) {
     const refreshBtn = document.getElementById("refreshBtn");
     refreshBtn.disabled = true;
+
+    // 优先秒开本地缓存，后台静默同步最新数据
+    if (!forceRefresh && !state.settings.demoMode) {
+      const cached = loadCachedOverview(state.month);
+      if (cached) {
+        state.data = cached;
+        renderAll();
+      }
+    }
+
     try {
+      if (state.settings.demoMode) {
+        state.data = buildLocalFallbackDemo(state.month);
+        renderAll();
+        return;
+      }
+
       const qs = new URLSearchParams({ month: state.month });
-      if (state.settings.demoMode) qs.set("demo", "true");
+      if (forceRefresh) qs.set("refresh", "1");
       const url = buildApiUrl(`/api/overview?${qs.toString()}`);
 
       const res = await fetch(url, { headers: buildHeaders() });
@@ -273,9 +303,16 @@
       }
       const data = await res.json();
       state.data = data;
+      saveCachedOverview(state.month, data);
       renderAll();
     } catch (err) {
-      // Fall back to local demo data when unconfigured or offline
+      if (state.data && state.data.meta?.data_source !== "demo") {
+        // 已有缓存数据时保留展示，只提示刷新失败
+        const copy = { ...state.data, meta: { ...state.data.meta, warnings: [`刷新失败 (${err.message})，当前显示上次缓存数据。`] } };
+        state.data = copy;
+        renderAll();
+        return;
+      }
       const fallback = buildLocalFallbackDemo(state.month);
       if (state.settings.apiBaseUrl) {
         fallback.meta.warnings = [
@@ -294,12 +331,12 @@
     if (!d) return;
     const cur = d.meta?.currency || "USD";
 
-    // Header badges
     document.getElementById("projectBadge").textContent = d.meta?.project_id || "未配置项目";
     const srcEl = document.getElementById("sourceBadge");
     const srcMap = {
       "bigquery+monitoring": ["BigQuery + 监控", "chip-ok"],
       bigquery: ["BigQuery 账单", "chip-ok"],
+      monitoring_estimate: ["实时监控估算", "chip-warn"],
       monitoring_only: ["仅监控指标", "chip-warn"],
       demo: ["演示模式", "chip-info"],
     };
@@ -307,7 +344,6 @@
     srcEl.textContent = srcText;
     srcEl.className = `chip ${srcClass}`;
 
-    // Warnings banner
     const bannerBox = document.getElementById("bannerContainer");
     const warnings = d.meta?.warnings || [];
     if (warnings.length > 0) {
@@ -326,7 +362,6 @@
       bannerBox.innerHTML = "";
     }
 
-    // KPIs
     const s = d.summary || {};
     const cb = s.credits_breakdown || {};
     document.getElementById("kpiNet").textContent = fmtMoney(s.net_cost, cur);
@@ -345,7 +380,6 @@
       exceeded > 0 ? `${exceeded} 项超额` : warning > 0 ? `${warning} 项预警` : `${okCount}/${ft.length} 正常`;
     document.getElementById("kpiFreeSub").textContent = `正常 ${okCount} · 预警 ${warning} · 超额 ${exceeded}`;
 
-    // Last updated
     const ts = d.meta?.last_updated ? new Date(d.meta.last_updated).toLocaleString("zh-CN") : "刚刚";
     document.getElementById("lastUpdated").textContent = `上次同步：${ts}`;
 
@@ -361,51 +395,54 @@
     const box = document.getElementById("dailyChart");
     const tip = document.getElementById("chartTooltip");
     if (!rows.length) {
-      box.innerHTML = `<div class="empty-state">暂无每日账单趋势数据（配置 BigQuery 账单导出后自动展示）</div>`;
+      box.innerHTML = `<div class="empty-state">暂无按日账单趋势（BigQuery 同步当月数据后自动展示）</div>`;
       tip.textContent = "";
       return;
     }
 
     const maxVal = Math.max(...rows.map((r) => Math.max(r.gross, r.net, Math.abs(r.credits))), 0.01);
-    const barW = 18;
-    const gap = 8;
-    const padL = 42;
-    const padR = 12;
-    const padT = 14;
+    const padL = 48;
+    const padR = 14;
+    const padT = 16;
     const padB = 28;
-    const chartH = 160;
-    const width = Math.max(540, padL + padR + rows.length * (barW + gap));
+    const chartH = 180;
     const totalH = padT + chartH + padB;
+
+    const containerW = Math.max(320, Math.floor(box.clientWidth || 960));
+    const plotW = containerW - padL - padR;
+    const slotW = plotW / rows.length;
+    const barW = Math.max(6, Math.min(36, Math.floor(slotW * 0.62)));
 
     const yTicks = [0, 0.5, 1].map((f) => {
       const y = padT + chartH * (1 - f);
       const label = fmtMoney(maxVal * f, cur);
       return `
-        <line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="3,3"/>
-        <text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="currentColor" fill-opacity="0.55" font-size="10">${label}</text>
+        <line x1="${padL}" y1="${y}" x2="${containerW - padR}" y2="${y}" stroke="currentColor" stroke-opacity="0.12" stroke-dasharray="3,3"/>
+        <text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="currentColor" fill-opacity="0.55" font-size="11">${label}</text>
       `;
     });
 
     const bars = rows.map((r, i) => {
-      const x = padL + i * (barW + gap);
+      const centerX = padL + i * slotW + slotW / 2;
+      const x = centerX - barW / 2;
       const grossH = (r.gross / maxVal) * chartH;
       const netH = (Math.max(0, r.net) / maxVal) * chartH;
       const grossY = padT + chartH - grossH;
       const netY = padT + chartH - netH;
       const dayLabel = r.date.slice(8);
-      const showLabel = rows.length <= 16 || i % 2 === 0 || i === rows.length - 1;
+      const showLabel = rows.length <= 20 || i % 2 === 0 || i === rows.length - 1;
 
       return `
         <g class="chart-bar-group" data-idx="${i}" style="cursor:pointer">
-          <rect x="${x}" y="${grossY}" width="${barW}" height="${Math.max(2, grossH)}" rx="3" fill="#64748b" fill-opacity="0.45"/>
-          <rect x="${x}" y="${netY}" width="${barW}" height="${Math.max(2, netH)}" rx="3" fill="var(--primary)"/>
-          ${showLabel ? `<text x="${x + barW / 2}" y="${totalH - 8}" text-anchor="middle" fill="currentColor" fill-opacity="0.6" font-size="10">${dayLabel}</text>` : ""}
+          <rect x="${x}" y="${grossY}" width="${barW}" height="${Math.max(2, grossH)}" rx="4" fill="#64748b" fill-opacity="0.45"/>
+          <rect x="${x}" y="${netY}" width="${barW}" height="${Math.max(2, netH)}" rx="4" fill="var(--primary)"/>
+          ${showLabel ? `<text x="${centerX}" y="${totalH - 8}" text-anchor="middle" fill="currentColor" fill-opacity="0.65" font-size="11">${dayLabel}</text>` : ""}
         </g>
       `;
     });
 
     box.innerHTML = `
-      <svg viewBox="0 0 ${width} ${totalH}" width="100%" height="${totalH}" preserveAspectRatio="xMinYMid meet">
+      <svg viewBox="0 0 ${containerW} ${totalH}" style="width:100%;height:auto;display:block;">
         ${yTicks.join("")}
         ${bars.join("")}
       </svg>
@@ -622,6 +659,9 @@
     document.querySelectorAll(".tab-panel").forEach((p) => {
       p.classList.toggle("active", p.id === `tab-${tabName}`);
     });
+    if (tabName === "overview" && state.data) {
+      renderDailyChart(state.data.daily_trend || [], state.data.meta?.currency || "USD");
+    }
   }
 
   function openSettings() {
@@ -689,7 +729,7 @@
     monthPicker.addEventListener("change", () => {
       if (monthPicker.value) {
         state.month = monthPicker.value;
-        fetchOverview();
+        fetchOverview(false);
       }
     });
 
@@ -701,7 +741,7 @@
       btn.addEventListener("click", () => switchTab(btn.getAttribute("data-jump")));
     });
 
-    document.getElementById("refreshBtn").addEventListener("click", fetchOverview);
+    document.getElementById("refreshBtn").addEventListener("click", () => fetchOverview(true));
     document.getElementById("settingsBtn").addEventListener("click", openSettings);
     document.getElementById("openSettingsFooter").addEventListener("click", openSettings);
     document.getElementById("themeBtn").addEventListener("click", () => {
@@ -722,11 +762,21 @@
         demoMode: document.getElementById("demoModeInput").checked,
       });
       closeSettings();
-      fetchOverview();
+      fetchOverview(true);
+    });
+
+    let resizeTimer = null;
+    window.addEventListener("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (state.data && state.activeTab === "overview") {
+          renderDailyChart(state.data.daily_trend || [], state.data.meta?.currency || "USD");
+        }
+      }, 150);
     });
 
     initPWA();
-    fetchOverview();
+    fetchOverview(false);
   }
 
   document.addEventListener("DOMContentLoaded", init);
