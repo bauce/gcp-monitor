@@ -1,4 +1,4 @@
-name: Deploy GitHub Pages
+name: Deploy PWA to GitHub Pages
 
 on:
   push:
@@ -23,15 +23,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      # 如需构建，在这里加安装依赖与构建命令，例如：
-      # - run: npm ci && npm run build
-
-      - name: Upload artifact
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+      - name: Upload frontend artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: ./frontend # 改成你要发布的目录
-
+          path: ./frontend
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
