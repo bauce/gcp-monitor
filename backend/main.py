@@ -116,6 +116,19 @@ ALWAYS_FREE_QUOTAS = [
     ("cloud_logging", "Cloud Logging 日志摄取", "运维", 50.0, "GiB", "每项目每月前 50 GiB 免费"),
 ]
 
+# 当月累计型指标（BigQuery 有延迟，合并当月视图时取 BigQuery 与实时监控的较大值）
+CUMULATIVE_FREE_TIER_KEYS = {
+    "cloud_run_requests",
+    "cloud_run_cpu",
+    "cloud_run_mem",
+    "gcs_class_a",
+    "gcs_class_b",
+    "gce_e2_micro",
+    "network_egress_na",
+    "bigquery_queries",
+    "cloud_logging",
+}
+
 
 def _cache_get(month: str, now_ts: float) -> dict[str, Any] | None:
     with _CACHE_LOCK:
@@ -516,7 +529,19 @@ def _query_compute_inventory() -> tuple[dict[str, Any] | None, list[str]]:
 
 
 def _parse_audit_insert_entries(entries: list[dict[str, Any]]) -> dict[str, dict[Any, dict[str, Any]]]:
-    """解析 Cloud Logging Admin Activity 中 compute.instances.insert 记录（按新到旧，保留首条匹配）。"""
+    """解析 Cloud Logging Admin Activity 中 compute.instances.insert/bulkInsert 记录（按新到旧，并通过 operation.id 关联首尾条目）。"""
+    op_to_id: dict[str, str] = {}
+    for entry in entries or []:
+        op_id = str((entry.get("operation") or {}).get("id") or "")
+        if not op_id or op_id in op_to_id:
+            continue
+        proto = entry.get("protoPayload") or {}
+        resp = proto.get("response") or {}
+        res_labels = (entry.get("resource") or {}).get("labels") or {}
+        cand_id = str(res_labels.get("instance_id") or resp.get("targetId") or "")
+        if cand_id and cand_id != "0":
+            op_to_id[op_id] = cand_id
+
     by_id: dict[str, dict[str, Any]] = {}
     by_name_zone: dict[tuple[str, str], dict[str, Any]] = {}
     by_name: dict[str, dict[str, Any]] = {}
@@ -527,21 +552,25 @@ def _parse_audit_insert_entries(entries: list[dict[str, Any]]) -> dict[str, dict
         resp = proto.get("response") or {}
         res_labels = (entry.get("resource") or {}).get("labels") or {}
 
-        mtype = str(req.get("machineType") or "").rsplit("/", 1)[-1]
+        inst_props = req.get("instanceProperties") or {}
+        mtype = str(req.get("machineType") or inst_props.get("machineType") or "").rsplit("/", 1)[-1]
         if not mtype:
             continue
 
         name = str(req.get("name") or "")
+        op_id = str((entry.get("operation") or {}).get("id") or "")
         inst_id = str(res_labels.get("instance_id") or resp.get("targetId") or "")
+        if not inst_id or inst_id == "0":
+            inst_id = op_to_id.get(op_id, "")
         zone = str(res_labels.get("zone") or (req.get("zone") or "").rsplit("/", 1)[-1] or "")
         region = "-".join(zone.split("-")[:-1]) if "-" in zone else zone
 
-        sched = req.get("scheduling") or {}
+        sched = req.get("scheduling") or inst_props.get("scheduling") or {}
         is_spot = bool(sched.get("preemptible") or str(sched.get("provisioningModel") or "").upper() == "SPOT")
 
         has_ext_ip = False
         net_tier = "PREMIUM"
-        for nic in req.get("networkInterfaces") or []:
+        for nic in (req.get("networkInterfaces") or inst_props.get("networkInterfaces") or []):
             for ac in nic.get("accessConfigs") or []:
                 has_ext_ip = True
                 net_tier = str(ac.get("networkTier") or "PREMIUM").upper()
@@ -582,9 +611,11 @@ def _query_deleted_vm_audit_configs(
     if not clean_ids and not clean_names:
         return None, []
 
+    since_iso = (datetime.now(timezone.utc) - timedelta(days=365)).strftime("%Y-%m-%dT%H:%M:%SZ")
     filters = [
         f'logName="projects/{GCP_PROJECT_ID}/logs/cloudaudit.googleapis.com%2Factivity"',
-        'protoPayload.methodName=~"compute\\.instances\\.insert$"',
+        f'timestamp>="{since_iso}"',
+        'protoPayload.methodName=~"compute\\.instances\\.(insert|bulkInsert)$"',
     ]
     targets: list[str] = []
     for i in clean_ids:
@@ -1107,42 +1138,21 @@ def _query_monitoring(month: str) -> dict[str, Any]:
             aligner = monitoring_v3.Aggregation.Aligner.ALIGN_MAX
         else:
             aligner = monitoring_v3.Aggregation.Aligner.ALIGN_SUM
-        base_agg_dict: dict[str, Any] = {
-            "alignment_period": {"seconds": 86400},
-            "per_series_aligner": aligner,
-        }
-        agg_dict = dict(base_agg_dict)
-        # Cloud Monitoring 默认不返回 metadata.system_labels.machine_type，必须在 group_by_fields 中显式声明才会填充
-        if key == "gce_uptime_total":
-            agg_dict["cross_series_reducer"] = monitoring_v3.Aggregation.Reducer.REDUCE_SUM
-            agg_dict["group_by_fields"] = [
-                "resource.label.instance_id",
-                "resource.label.zone",
-                "metric.label.instance_name",
-                "metadata.system_labels.machine_type",
-            ]
-        try:
-            series = list(client.list_time_series(
-                request={
-                    "name": f"projects/{GCP_PROJECT_ID}",
-                    "filter": f'metric.type = "{metric}"',
-                    "interval": interval,
-                    "aggregation": monitoring_v3.Aggregation(agg_dict),
-                    "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
-                }
-            ))
-        except Exception:
-            if key != "gce_uptime_total":
-                raise
-            series = client.list_time_series(
-                request={
-                    "name": f"projects/{GCP_PROJECT_ID}",
-                    "filter": f'metric.type = "{metric}"',
-                    "interval": interval,
-                    "aggregation": monitoring_v3.Aggregation(base_agg_dict),
-                    "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
-                }
-            )
+        agg = monitoring_v3.Aggregation(
+            {
+                "alignment_period": {"seconds": 86400},
+                "per_series_aligner": aligner,
+            }
+        )
+        series = client.list_time_series(
+            request={
+                "name": f"projects/{GCP_PROJECT_ID}",
+                "filter": f'metric.type = "{metric}"',
+                "interval": interval,
+                "aggregation": agg,
+                "view": monitoring_v3.ListTimeSeriesRequest.TimeSeriesView.FULL,
+            }
+        )
         total = 0.0
         per_vm: dict[str, float] = {}
         per_vm_meta: dict[str, dict[str, Any]] = {}
@@ -1274,14 +1284,58 @@ def _compute_cloud_run_cpu_mem(
     return round(inst_s, 2), round(inst_s * 1.0, 2), round(inst_s * 0.5, 2), specs_exact
 
 
+def _calc_monitoring_e2_micro_hours(
+    vm_uptime_by_id: dict[str, float],
+    vm_meta_by_id: dict[str, dict[str, Any]],
+    audit_configs: dict[str, dict[Any, dict[str, Any]]] | None = None,
+) -> float:
+    """汇总 Monitoring 中本月所有免费区非 Spot e2-micro（含存活与已删除）的累计小时数。"""
+    audit_by_id = (audit_configs or {}).get("by_id") or {}
+    audit_by_nz = (audit_configs or {}).get("by_name_zone") or {}
+    audit_by_name = (audit_configs or {}).get("by_name") or {}
+    total = 0.0
+    for vm_key, hrs in vm_uptime_by_id.items():
+        if hrs <= 0:
+            continue
+        meta = vm_meta_by_id.get(vm_key, {})
+        name = str(meta.get("name") or "")
+        zone = str(meta.get("zone") or "")
+        region = str(meta.get("region") or "")
+        audit_cfg = (
+            audit_by_id.get(vm_key)
+            or (audit_by_id.get(meta["id"]) if meta.get("id") else None)
+            or (audit_by_nz.get((name, zone)) if name and zone else None)
+            or (audit_by_name.get(name) if name else None)
+        )
+        if audit_cfg:
+            mtype = str(audit_cfg.get("machine_type") or "")
+            is_spot = bool(audit_cfg.get("is_spot"))
+            region = region or str(audit_cfg.get("region") or "")
+        else:
+            mtype, _ = _infer_machine_type(meta)
+            is_spot = False
+        if is_spot or mtype.lower() != "e2-micro":
+            continue
+        if region and region not in FREE_E2_REGIONS:
+            continue
+        total += hrs
+    return round(total, 2)
+
+
 def _build_free_tier(
     bq_u: dict[str, float],
     mon_u: dict[str, float],
     extra_notes: dict[str, str] | None = None,
+    prefer_max: bool = False,
 ) -> list[dict[str, Any]]:
     items = []
     for key, name, group, limit, unit, note in ALWAYS_FREE_QUOTAS:
-        used = round(bq_u[key], 2) if bq_u.get(key, 0) > 0 else round(mon_u.get(key, 0.0), 2)
+        bq_val = float(bq_u.get(key, 0.0) or 0.0)
+        mon_val = float(mon_u.get(key, 0.0) or 0.0)
+        if prefer_max and key in CUMULATIVE_FREE_TIER_KEYS:
+            used = round(max(bq_val, mon_val), 2)
+        else:
+            used = round(bq_val, 2) if bq_val > 0 else round(mon_val, 2)
         pct = round((used / limit) * 100, 1) if limit > 0 else 0.0
         status = "exceeded" if pct >= 100 else ("warning" if pct >= 80 else "ok")
         final_note = note
@@ -1943,8 +1997,10 @@ def gcp_monitor(request):
             mon_usage["cloud_run_mem"] = cr_mem_s
         if artifact_registry is not None and artifact_registry["storage_gib"] > 0:
             mon_usage["artifact_registry"] = artifact_registry["storage_gib"]
-        if bq_data.get("ft_usage", {}).get("gce_e2_micro", 0) <= 0 and vm_uptime_by_id:
-            e2_mon_hours = 0.0
+        is_current_month = _month_progress(month)[4]
+        if (is_current_month or bq_data.get("ft_usage", {}).get("gce_e2_micro", 0) <= 0) and vm_uptime_by_id:
+            cand_ids: list[str] = []
+            cand_names: list[str] = []
             for vm_key, hrs in vm_uptime_by_id.items():
                 if hrs <= 0:
                     continue
@@ -1952,11 +2008,18 @@ def gcp_monitor(request):
                 region = str(meta.get("region") or "")
                 if region and region not in FREE_E2_REGIONS:
                     continue
-                mtype, _ = _infer_machine_type(meta)
-                if mtype.lower() == "e2-micro":
-                    e2_mon_hours += hrs
+                mid = str(meta.get("id") or (vm_key if vm_key.isdigit() else ""))
+                mname = str(meta.get("name") or ("" if vm_key.isdigit() else vm_key))
+                if mid:
+                    cand_ids.append(mid)
+                if mname:
+                    cand_names.append(mname)
+            bq_vm_audit = None
+            if cand_ids or cand_names:
+                bq_vm_audit, _ = _query_deleted_vm_audit_configs(cand_ids, cand_names)
+            e2_mon_hours = _calc_monitoring_e2_micro_hours(vm_uptime_by_id, vm_meta_by_id, audit_configs=bq_vm_audit)
             if e2_mon_hours > 0:
-                mon_usage["gce_e2_micro"] = round(e2_mon_hours, 2)
+                mon_usage["gce_e2_micro"] = e2_mon_hours
 
         extra_ft_notes: dict[str, str] = {}
         if not cr_specs_exact:
@@ -1965,7 +2028,12 @@ def gcp_monitor(request):
         if artifact_registry is None:
             extra_ft_notes["artifact_registry"] = "无权限读取，请授权 roles/artifactregistry.reader 后重试"
 
-        free_tier = _build_free_tier(bq_data.get("ft_usage", {}), mon_usage, extra_notes=extra_ft_notes)
+        free_tier = _build_free_tier(
+            bq_data.get("ft_usage", {}),
+            mon_usage,
+            extra_notes=extra_ft_notes,
+            prefer_max=is_current_month,
+        )
         has_monitoring = any(v > 0 for v in mon_usage.values()) or bool(api_usage.get("total_requests"))
         payload = {
             "meta": {

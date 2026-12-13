@@ -658,38 +658,77 @@ class BackendTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertAlmostEqual(res["ft_usage"]["gce_e2_micro"], 240.0, places=2)
 
-        # 2) BigQuery 尚未同步 e2-micro 免费抵扣行时，合并模式应回退用 Monitoring 的免费区 e2-micro 运行时长
+        # 2) 当月 BigQuery 仅有部分日期（如仅 1-2 号 24h），合并模式应取实时监控含已删除实例的较大值（50 + 120 = 170h，同时排除 Spot e2-micro）
         fake_bq = {
             "currency": "USD",
             "summary": {"gross_cost": 1.0, "credits_total": 0.0, "net_cost": 1.0, "credits_breakdown": {}, "days_elapsed": 13, "days_in_month": 31, "projected_net": 2.38},
             "daily_trend": [],
             "services": [],
             "categories": {},
-            "ft_usage": {},
+            "ft_usage": {"gce_e2_micro": 24.0},
         }
         mon_res = _empty_mon_res(
-            usage={"gce_uptime_total": 180.0},
-            vm_uptime_by_id={"vm-free": 120.5, "vm-paid": 59.5},
+            usage={"gce_uptime_total": 259.5},
+            vm_uptime_by_id={"101": 50.0, "102": 120.0, "103": 30.0, "104": 59.5},
             vm_meta_by_id={
-                "vm-free": {"id": "vm-free", "name": "free-box", "region": "us-central1", "machine_type": "e2-micro"},
-                "vm-paid": {"id": "vm-paid", "name": "asia-box", "region": "asia-east1", "machine_type": "e2-micro"},
+                "101": {"id": "101", "name": "live-free", "region": "us-central1", "reserved_cores": 0.25},
+                "102": {"id": "102", "name": "deleted-free", "region": "us-west1"},
+                "103": {"id": "103", "name": "deleted-spot-micro", "region": "us-central1"},
+                "104": {"id": "104", "name": "asia-box", "region": "asia-east1", "machine_type": "e2-micro"},
             },
         )
+        fake_audit = {
+            "by_id": {
+                "102": {"machine_type": "e2-micro", "is_spot": False, "region": "us-west1"},
+                "103": {"machine_type": "e2-micro", "is_spot": True, "region": "us-central1"},
+            },
+            "by_name_zone": {},
+            "by_name": {},
+        }
+        current_month = datetime.now(timezone.utc).strftime("%Y-%m")
         with (
             patch.object(backend, "API_KEY", ""),
             patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
             patch.object(backend, "CACHE_TTL_SECONDS", 0),
             patch.object(backend, "_query_bigquery", return_value=fake_bq),
             patch.object(backend, "_query_monitoring", return_value=mon_res),
+            patch.object(backend, "_query_deleted_vm_audit_configs", return_value=(fake_audit, [])),
             patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
             patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
             patch.object(backend, "_query_compute_inventory") as m_inv,
         ):
-            body, status, _ = backend.gcp_monitor(FakeRequest(args={"month": "2026-12"}))
+            body, status, _ = backend.gcp_monitor(FakeRequest(args={"month": current_month}))
             self.assertEqual(status, 200)
             m_inv.assert_not_called()
             ft_map = {x["key"]: x for x in json.loads(body)["free_tier"]}
-            self.assertEqual(ft_map["gce_e2_micro"]["used"], 120.5)
+            self.assertEqual(ft_map["gce_e2_micro"]["used"], 170.0)
+
+    def test_parse_audit_insert_entries_links_first_and_last_via_operation_id(self):
+        entries = [
+            # 结束日志（last=True）：有真实 instance_id，但没有 request.machineType
+            {
+                "operation": {"id": "op-123", "last": True},
+                "resource": {"labels": {"instance_id": "999888", "zone": "us-central1-a"}},
+                "protoPayload": {"response": {"targetId": "999888"}},
+            },
+            # 开始日志（first=True）：有 request.machineType，但 instance_id 为 "0" 或空
+            {
+                "operation": {"id": "op-123", "first": True},
+                "resource": {"labels": {"instance_id": "0", "zone": "us-central1-a"}},
+                "protoPayload": {
+                    "request": {
+                        "name": "free-micro-old",
+                        "machineType": "zones/us-central1-a/machineTypes/e2-micro",
+                        "scheduling": {"provisioningModel": "STANDARD"},
+                    }
+                },
+            },
+        ]
+        parsed = backend._parse_audit_insert_entries(entries)
+        self.assertIn("999888", parsed["by_id"])
+        self.assertEqual(parsed["by_id"]["999888"]["machine_type"], "e2-micro")
+        self.assertFalse(parsed["by_id"]["999888"]["is_spot"])
+        self.assertEqual(parsed["by_id"]["999888"]["region"], "us-central1")
 
     def test_deleted_e2_micro_counted_with_live_e2_micro_when_system_label_present(self):
         now = datetime(2026, 12, 13, 14, 0, tzinfo=timezone.utc)
