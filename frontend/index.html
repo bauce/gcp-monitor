@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="description" content="Google Cloud 费用、抵扣、资源用量与 Always Free 免费额度监控 PWA" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="GCP 监控" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="icon" type="image/png" href="./icons/icon-192.png" />
+  <title>GCP 账单与用量监控</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <h1>GCP 账单与用量</h1>
+          <div class="brand-sub">
+            <span id="projectBadge" class="chip chip-muted">未连接</span>
+            <span id="sourceBadge" class="chip chip-info">初始化</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <input type="month" id="monthPicker" class="month-input" aria-label="选择账期月份" />
+        <button id="installBtn" class="btn btn-accent hidden" title="安装为桌面/手机应用">安装 PWA</button>
+        <button id="refreshBtn" class="btn btn-icon" title="刷新数据" aria-label="刷新数据">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+            <polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+        <button id="themeBtn" class="btn btn-icon" title="切换深浅色主题" aria-label="切换主题">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="5"/>
+            <line x1="12" y1="1" x2="12" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="23"/>
+            <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+            <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+            <line x1="1" y1="12" x2="3" y2="12"/>
+            <line x1="21" y1="12" x2="23" y2="12"/>
+            <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+            <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+          </svg>
+        </button>
+        <button id="settingsBtn" class="btn btn-primary" title="配置 Cloud Run 后端">设置</button>
+      </div>
+    </header>
+
+    <div id="bannerContainer" class="banner-container hidden"></div>
+
+    <nav class="tabbar" role="tablist">
+      <button class="tab active" data-tab="overview" role="tab" aria-selected="true">费用总览</button>
+      <button class="tab" data-tab="free-tier" role="tab" aria-selected="false">免费额度</button>
+      <button class="tab" data-tab="usage" role="tab" aria-selected="false">资源用量</button>
+      <button class="tab" data-tab="services" role="tab" aria-selected="false">服务与 SKU</button>
+    </nav>
+
+    <main class="main-content">
+      <section class="kpi-grid" aria-label="核心费用指标">
+        <article class="kpi-card kpi-net">
+          <div class="kpi-label">实付净费用 (Net)</div>
+          <div id="kpiNet" class="kpi-value">--</div>
+          <div id="kpiProjected" class="kpi-sub">本月预计 --</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">原价总费用 (Gross)</div>
+          <div id="kpiGross" class="kpi-value">--</div>
+          <div id="kpiDays" class="kpi-sub">已统计 -- 天</div>
+        </article>
+
+        <article class="kpi-card kpi-credits">
+          <div class="kpi-label">抵扣总额 (Credits)</div>
+          <div id="kpiCredits" class="kpi-value">--</div>
+          <div id="kpiCreditsSub" class="kpi-sub">免费额度 -- · 赠金 --</div>
+        </article>
+
+        <article class="kpi-card">
+          <div class="kpi-label">Always Free 免费额度</div>
+          <div id="kpiFreeHealth" class="kpi-value">--</div>
+          <div id="kpiFreeSub" class="kpi-sub">监控 12 项核心免费指标</div>
+        </article>
+      </section>
+
+      <section id="tab-overview" class="tab-panel active">
+        <div class="panel-grid">
+          <article class="card card-wide">
+            <div class="card-header">
+              <div>
+                <h2>每日费用与抵扣趋势</h2>
+                <p class="card-sub">柱状显示原价与抵扣后实付，悬浮或点击柱体查看当日明细</p>
+              </div>
+              <div class="legend">
+                <span class="legend-item"><i class="dot dot-gross"></i>原价</span>
+                <span class="legend-item"><i class="dot dot-net"></i>实付</span>
+                <span class="legend-item"><i class="dot dot-credit"></i>抵扣</span>
+              </div>
+            </div>
+            <div id="dailyChart" class="chart-box"></div>
+            <div id="chartTooltip" class="chart-caption">点击或悬停图表柱条查看单日费用与抵扣</div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>抵扣构成 (Credits)</h2>
+                <p class="card-sub">免费额度、赠金与持续使用折扣明细</p>
+              </div>
+            </div>
+            <div id="creditsBreakdown" class="credits-list"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>高使用率免费额度预警</h2>
+                <p class="card-sub">按使用百分比降序排列前 5 项</p>
+              </div>
+              <button class="link-btn" data-jump="free-tier">查看全部 →</button>
+            </div>
+            <div id="topFreeTier" class="quota-compact-list"></div>
+          </article>
+        </div>
+      </section>
+
+      <section id="tab-free-tier" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>GCP Always Free 免费额度使用情况</h2>
+              <p class="card-sub">绿色 &lt;80% 安全 · 橙色 80%~99% 预警 · 红色 ≥100% 超出免费额度</p>
+            </div>
+            <div id="freeTierFilters" class="filter-pills"></div>
+          </div>
+          <div id="freeTierGrid" class="quota-grid"></div>
+        </div>
+      </section>
+
+      <section id="tab-usage" class="tab-panel">
+        <div id="categoryGrid" class="category-grid"></div>
+      </section>
+
+      <section id="tab-services" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>各服务费用与 SKU 用量明细</h2>
+              <p class="card-sub">点击任意服务展开 SKU 级用量、原价、抵扣与净费用</p>
+            </div>
+          </div>
+          <div id="servicesList" class="services-list"></div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span id="lastUpdated">尚未同步</span>
+      <span>·</span>
+      <button id="openSettingsFooter" class="link-btn">后端接口配置</button>
+    </footer>
+  </div>
+
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-backdrop" data-close="modal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="settingsTitle">Cloud Run 后端连接设置</h2>
+        <button class="btn btn-icon" data-close="modal" aria-label="关闭">✕</button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <label class="field">
+          <span>Cloud Run 服务地址 (API Base URL)</span>
+          <input
+            type="url"
+            id="apiBaseUrlInput"
+            placeholder="例如 https://gcp-monitor-xxxx-uc.a.run.app（同源部署可留空）"
+          />
+          <small>若前后端部署在同一个 Cloud Run 服务中，留空即可自动请求当前域名。</small>
+        </label>
+
+        <label class="field">
+          <span>访问密钥 (API Key)</span>
+          <input
+            type="password"
+            id="apiKeyInput"
+            placeholder="与 Cloud Run 环境变量 API_KEY 一致"
+            autocomplete="off"
+          />
+          <small>仅保存在当前浏览器本地 localStorage，请求时通过 X-API-Key 请求头发送。</small>
+        </label>
+
+        <label class="toggle-field">
+          <div>
+            <strong>演示数据模式 (Demo Mode)</strong>
+            <small>无需连接真实 GCP 账号即可预览完整界面与交互</small>
+          </div>
+          <input type="checkbox" id="demoModeInput" />
+        </label>
+
+        <div id="testResult" class="test-result hidden"></div>
+
+        <div class="modal-actions">
+          <button type="button" id="testConnBtn" class="btn">测试连通性</button>
+          <button type="submit" class="btn btn-primary">保存并刷新</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
