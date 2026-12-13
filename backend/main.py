@@ -784,6 +784,8 @@ def _process_bigquery_rows(
         return None
 
     days_in_month, days_elapsed, elapsed_hours, _, is_current_month = _month_progress(month, now)
+    first_day = f"{month}-01"
+    last_day = f"{month}-{days_in_month:02d}"
 
     currency = DEFAULT_CURRENCY
     daily_map: dict[str, dict[str, float]] = defaultdict(lambda: {"gross": 0.0, "credits": 0.0})
@@ -811,8 +813,18 @@ def _process_bigquery_rows(
         cb["committed_use"] += cc
         cb["other"] += co
 
-        daily_map[r.d]["gross"] += g
-        daily_map[r.d]["credits"] += c
+        bucket_day = str(r.d or "")
+        if bucket_day < first_day:
+            if abs(g) > 0 or abs(c) > 0:
+                daily_map[first_day]["gross"] += g
+                daily_map[first_day]["credits"] += c
+        elif bucket_day > last_day:
+            if abs(g) > 0 or abs(c) > 0:
+                daily_map[last_day]["gross"] += g
+                daily_map[last_day]["credits"] += c
+        else:
+            daily_map[bucket_day]["gross"] += g
+            daily_map[bucket_day]["credits"] += c
 
         key = (r.svc, r.sku)
         item = sku_map.setdefault(

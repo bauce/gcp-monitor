@@ -542,7 +542,7 @@
       const grossY = padT + chartH - grossH;
       const netY = padT + chartH - netH;
       const creditH = Math.max(0, grossH - netH);
-      const dayLabel = r.date.slice(8);
+      const dayLabel = rows.length <= 12 ? r.date.slice(5) : r.date.slice(8);
       const showLabel = rows.length <= 20 || i % 2 === 0 || i === rows.length - 1;
 
       return `

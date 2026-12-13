@@ -564,6 +564,52 @@ class BackendTests(unittest.TestCase):
             self.assertAlmostEqual(ar_res["storage_gib"], 1.5, places=3)
             self.assertEqual(ar_res["repo_count"], 2)
 
+    def test_process_bigquery_rows_clamps_cross_month_boundary_dates(self):
+        now = datetime(2026, 12, 13, 8, 0, tzinfo=timezone.utc)
+        rows = [
+            SimpleNamespace(
+                d="2026-11-30", cur="USD", svc="Compute Engine", sku="VM A", unit="h",
+                amt=5.0, gross=1.20, cred=-0.20, c_free=-0.20, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2026-11-30", cur="USD", svc="Cloud Storage", sku="Free Bucket", unit="GiB",
+                amt=1.0, gross=0.0, cred=0.0, c_free=0.0, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2026-12-12", cur="USD", svc="Compute Engine", sku="VM A", unit="h",
+                amt=8.0, gross=2.00, cred=-0.50, c_free=-0.50, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2027-01-01", cur="USD", svc="Networking", sku="Egress", unit="GiB",
+                amt=2.0, gross=0.30, cred=0.0, c_free=0.0, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+        ]
+        res = backend._process_bigquery_rows(rows, "2026-12", now=now)
+        self.assertIsNotNone(res)
+        trend_by_date = {item["date"]: item for item in res["daily_trend"]}
+        self.assertTrue(all(d.startswith("2026-12-") for d in trend_by_date))
+        self.assertNotIn("2026-11-30", trend_by_date)
+        self.assertNotIn("2027-01-01", trend_by_date)
+        self.assertAlmostEqual(trend_by_date["2026-12-01"]["gross"], 1.20, places=2)
+        self.assertAlmostEqual(trend_by_date["2026-12-01"]["net"], 1.00, places=2)
+        self.assertAlmostEqual(trend_by_date["2026-12-31"]["gross"], 0.30, places=2)
+        self.assertAlmostEqual(sum(d["gross"] for d in res["daily_trend"]), res["summary"]["gross_cost"], places=2)
+        self.assertAlmostEqual(sum(d["net"] for d in res["daily_trend"]), res["summary"]["net_cost"], places=2)
+
+        # 只有零费用的跨月记录时，不应在 1 号额外制造一条 0 费用柱子
+        zero_rows = [
+            SimpleNamespace(
+                d="2026-11-30", cur="USD", svc="Cloud Storage", sku="Free Bucket", unit="GiB",
+                amt=1.0, gross=0.0, cred=0.0, c_free=0.0, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2026-12-12", cur="USD", svc="Compute Engine", sku="VM A", unit="h",
+                amt=8.0, gross=2.00, cred=-0.50, c_free=-0.50, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+        ]
+        res_zero = backend._process_bigquery_rows(zero_rows, "2026-12", now=now)
+        self.assertEqual([d["date"] for d in res_zero["daily_trend"]], ["2026-12-12"])
+
 
 if __name__ == "__main__":
     unittest.main()
