@@ -610,6 +610,35 @@ class BackendTests(unittest.TestCase):
         res_zero = backend._process_bigquery_rows(zero_rows, "2026-12", now=now)
         self.assertEqual([d["date"] for d in res_zero["daily_trend"]], ["2026-12-12"])
 
+    def test_bigquery_daily_details_and_untruncated_category_labels(self):
+        now = datetime(2026, 12, 13, 8, 0, tzinfo=timezone.utc)
+        long_sku = "Network Intelligence Center Topology Monitoring Active Entities"
+        rows = [
+            SimpleNamespace(
+                d="2026-12-12", cur="USD", svc="Network Intelligence Center", sku=long_sku, unit="entity-h",
+                amt=12.5, gross=1.50, cred=-0.50, c_free=-0.50, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+            SimpleNamespace(
+                d="2026-12-12", cur="USD", svc="Networking", sku="External IP Charge", unit="h",
+                amt=24.0, gross=0.12, cred=0.0, c_free=0.0, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+        ]
+        res = backend._process_bigquery_rows(rows, "2026-12", now=now)
+        self.assertIsNotNone(res)
+
+        # 资源分类卡片标签必须保留完整 SKU 名称（不再截断前 32 字符）
+        net_labels = [m["label"] for m in res["categories"]["network"]["metrics"]]
+        self.assertIn(long_sku, net_labels)
+
+        # 每日趋势包含按金额降序的当天明细
+        day = res["daily_trend"][0]
+        self.assertEqual(day["date"], "2026-12-12")
+        self.assertEqual(len(day["details"]), 2)
+        self.assertEqual(day["details"][0]["service"], "Network Intelligence Center")
+        self.assertEqual(day["details"][0]["sku"], long_sku)
+        self.assertAlmostEqual(day["details"][0]["net"], 1.00, places=2)
+        self.assertEqual(day["details"][1]["sku"], "External IP Charge")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -158,11 +158,46 @@
       freeSum += fc;
       promoSum += pc;
       sudSum += sc;
+      const ceGross = +(g * 0.45).toFixed(2);
+      const ceCred = +(c * 0.42).toFixed(2);
+      const netGross = +(g * 0.25).toFixed(2);
+      const netCred = +(c * 0.20).toFixed(2);
+      const crGross = +(g - ceGross - netGross).toFixed(2);
+      const crCred = +(c - ceCred - netCred).toFixed(2);
       daily.push({
         date: `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`,
         gross: g,
         credits: c,
         net: n,
+        details: [
+          {
+            service: "Compute Engine",
+            sku: "Spot Preemptible E2 Core (Singapore)",
+            usage: 16,
+            unit: "vCPU-h",
+            gross: ceGross,
+            credits: ceCred,
+            net: +Math.max(0, ceGross + ceCred).toFixed(2),
+          },
+          {
+            service: "Networking",
+            sku: "External IP Charge on Standard VM",
+            usage: 24,
+            unit: "h",
+            gross: netGross,
+            credits: netCred,
+            net: +Math.max(0, netGross + netCred).toFixed(2),
+          },
+          {
+            service: "Cloud Run",
+            sku: "Cloud Run CPU Allocation",
+            usage: 2400,
+            unit: "vCPU-s",
+            gross: crGross,
+            credits: crCred,
+            net: +Math.max(0, crGross + crCred).toFixed(2),
+          },
+        ],
       });
     }
 
@@ -545,8 +580,10 @@
       const dayLabel = rows.length <= 12 ? r.date.slice(5) : r.date.slice(8);
       const showLabel = rows.length <= 20 || i % 2 === 0 || i === rows.length - 1;
 
+      const slotX = padL + i * slotW;
       return `
-        <g class="chart-bar-group" data-idx="${i}" style="cursor:pointer">
+        <g class="chart-bar-group" data-idx="${i}" tabindex="0" role="button" aria-label="${escapeHtml(r.date)} 原价 ${fmtMoney(r.gross, cur)} 实付 ${fmtMoney(r.net, cur)}">
+          <rect class="bar-hit-bg" x="${slotX}" y="${padT}" width="${slotW}" height="${chartH + padB}" rx="6"/>
           <rect x="${x}" y="${grossY}" width="${barW}" height="${Math.max(2, grossH)}" rx="4" fill="#64748b" fill-opacity="0.35"/>
           ${creditH > 0.5 ? `<rect x="${x}" y="${grossY}" width="${barW}" height="${creditH}" rx="4" fill="var(--accent)" fill-opacity="0.72"/>` : ""}
           ${netH > 0 ? `<rect x="${x}" y="${netY}" width="${barW}" height="${Math.max(2, netH)}" rx="4" fill="var(--primary)"/>` : ""}
@@ -562,17 +599,62 @@
       </svg>
     `;
 
+    const groups = Array.from(box.querySelectorAll(".chart-bar-group"));
     const showDay = (idx) => {
       const r = rows[idx];
       if (!r) return;
-      tip.textContent = `${r.date}  ·  原价 ${fmtMoney(r.gross, cur)}  ·  抵扣 ${fmtMoney(r.credits, cur)}  ·  实付 ${fmtMoney(r.net, cur)}`;
+      groups.forEach((g, gIdx) => g.classList.toggle("active", gIdx === idx));
+
+      const details = Array.isArray(r.details) ? r.details : [];
+      const detailsHtml = details.length
+        ? `<div class="day-detail-list">
+            ${details
+              .map(
+                (item) => `
+              <div class="day-detail-row">
+                <div class="day-detail-main">
+                  <span class="day-detail-svc">${escapeHtml(item.service)}</span>
+                  <span class="day-detail-sku">${escapeHtml(item.sku)}</span>
+                  ${item.usage ? `<span class="day-detail-usage">${fmtNum(item.usage)} ${escapeHtml(item.unit || "")}</span>` : ""}
+                </div>
+                <div class="day-detail-costs">
+                  <span>原价 ${fmtMoney(item.gross, cur)}</span>
+                  <span class="num-credit">抵扣 ${fmtMoney(item.credits, cur)}</span>
+                  <strong class="num-net">实付 ${fmtMoney(item.net, cur)}</strong>
+                </div>
+              </div>`
+              )
+              .join("")}
+          </div>`
+        : "";
+
+      tip.innerHTML = `
+        <div class="day-detail-panel">
+          <div class="day-detail-head">
+            <strong>${escapeHtml(r.date)}</strong>
+            <div class="day-detail-nums">
+              <span>原价 <strong>${fmtMoney(r.gross, cur)}</strong></span>
+              <span>抵扣 <strong class="num-credit">${fmtMoney(r.credits, cur)}</strong></span>
+              <span>实付 <strong class="num-net">${fmtMoney(r.net, cur)}</strong></span>
+            </div>
+          </div>
+          ${detailsHtml}
+        </div>
+      `;
     };
     showDay(rows.length - 1);
 
-    box.querySelectorAll(".chart-bar-group").forEach((g) => {
+    groups.forEach((g) => {
       const idx = Number(g.getAttribute("data-idx"));
       g.addEventListener("mouseenter", () => showDay(idx));
       g.addEventListener("click", () => showDay(idx));
+      g.addEventListener("focus", () => showDay(idx));
+      g.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          showDay(idx);
+        }
+      });
     });
   }
 

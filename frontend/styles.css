@@ -448,10 +448,121 @@ html, body {
 }
 
 .chart-caption {
-  margin-top: 8px;
+  margin-top: 10px;
   font-size: 0.82rem;
   color: var(--text-muted);
   min-height: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-bar-group {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.chart-bar-group:focus {
+  outline: none;
+}
+
+.bar-hit-bg {
+  fill: transparent;
+  transition: fill 0.12s ease;
+}
+
+.chart-bar-group:hover .bar-hit-bg,
+.chart-bar-group.active .bar-hit-bg {
+  fill: var(--primary-soft);
+}
+
+.day-detail-panel {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.day-detail-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.day-detail-nums {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+
+.day-detail-nums strong {
+  color: var(--text);
+}
+
+.day-detail-nums .num-credit {
+  color: var(--accent);
+}
+
+.day-detail-list {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.day-detail-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 0.78rem;
+  padding: 4px 0;
+  border-bottom: 1px dashed var(--border);
+}
+
+.day-detail-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.day-detail-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.day-detail-svc {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.day-detail-sku {
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.day-detail-usage {
+  color: var(--text-muted);
+  font-size: 0.74rem;
+}
+
+.day-detail-costs {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
@@ -631,18 +742,26 @@ html, body {
 
 .cat-metric-row {
   display: flex;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 10px;
-  font-size: 0.85rem;
+  gap: 12px;
+  font-size: 0.84rem;
+  padding: 3px 0;
 }
 
 .cat-metric-row span {
   color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 
 .cat-metric-row strong {
   font-variant-numeric: tabular-nums;
   text-align: right;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* API Usage Card */
@@ -979,6 +1098,15 @@ html, body {
   }
   #settingsBtn .settings-label {
     display: none;
+  }
+  .day-detail-row {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .day-detail-costs {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 12px;
   }
 }
 

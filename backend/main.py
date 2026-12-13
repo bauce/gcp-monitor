@@ -788,7 +788,7 @@ def _process_bigquery_rows(
     last_day = f"{month}-{days_in_month:02d}"
 
     currency = DEFAULT_CURRENCY
-    daily_map: dict[str, dict[str, float]] = defaultdict(lambda: {"gross": 0.0, "credits": 0.0})
+    daily_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"gross": 0.0, "credits": 0.0, "items": {}})
     sku_map: dict[tuple[str, str], dict[str, Any]] = {}
     cb = {"free_tier": 0.0, "promotion": 0.0, "sustained_use": 0.0, "committed_use": 0.0, "other": 0.0}
     total_gross = 0.0
@@ -814,17 +814,27 @@ def _process_bigquery_rows(
         cb["other"] += co
 
         bucket_day = str(r.d or "")
+        target_day: str | None = None
         if bucket_day < first_day:
             if abs(g) > 0 or abs(c) > 0:
-                daily_map[first_day]["gross"] += g
-                daily_map[first_day]["credits"] += c
+                target_day = first_day
         elif bucket_day > last_day:
             if abs(g) > 0 or abs(c) > 0:
-                daily_map[last_day]["gross"] += g
-                daily_map[last_day]["credits"] += c
+                target_day = last_day
         else:
-            daily_map[bucket_day]["gross"] += g
-            daily_map[bucket_day]["credits"] += c
+            target_day = bucket_day
+
+        if target_day is not None:
+            day_entry = daily_map[target_day]
+            day_entry["gross"] += g
+            day_entry["credits"] += c
+            day_item = day_entry["items"].setdefault(
+                (r.svc, r.sku),
+                {"service": r.svc, "sku": r.sku, "unit": r.unit or "", "usage": 0.0, "gross": 0.0, "credits": 0.0},
+            )
+            day_item["usage"] += float(r.amt or 0.0)
+            day_item["gross"] += g
+            day_item["credits"] += c
 
         key = (r.svc, r.sku)
         item = sku_map.setdefault(
@@ -835,15 +845,32 @@ def _process_bigquery_rows(
         item["gross"] += g
         item["cred"] += c
 
-    daily_trend = [
-        {
+    daily_trend = []
+    for d, v in sorted(daily_map.items()):
+        raw_details = [
+            it for it in v["items"].values()
+            if abs(it["gross"]) > 0 or abs(it["credits"]) > 0 or it["usage"] > 0
+        ]
+        raw_details.sort(key=lambda it: (abs(it["gross"]), abs(it["credits"]), it["usage"]), reverse=True)
+        details = [
+            {
+                "service": it["service"],
+                "sku": it["sku"],
+                "usage": round(it["usage"], 3),
+                "unit": it["unit"],
+                "gross": round(it["gross"], 2),
+                "credits": round(it["credits"], 2),
+                "net": round(it["gross"] + it["credits"], 2),
+            }
+            for it in raw_details[:15]
+        ]
+        daily_trend.append({
             "date": d,
             "gross": round(v["gross"], 2),
             "credits": round(v["credits"], 2),
             "net": round(v["gross"] + v["credits"], 2),
-        }
-        for d, v in sorted(daily_map.items())
-    ]
+            "details": details,
+        })
 
     for k in cb:
         cb[k] = round(cb[k], 2)
@@ -861,8 +888,8 @@ def _process_bigquery_rows(
         cat_tot[cat]["gross"] += g
         cat_tot[cat]["credits"] += c
         cat_tot[cat]["net"] += n
-        if len(cat_tot[cat]["metrics"]) < 4 and (u_amt > 0 or g > 0):
-            cat_tot[cat]["metrics"].append({"label": sku[:32], "value": f"{u_amt:,.2f} {unit}".strip()})
+        if len(cat_tot[cat]["metrics"]) < 6 and (u_amt > 0 or g > 0):
+            cat_tot[cat]["metrics"].append({"label": sku, "value": f"{u_amt:,.2f} {unit}".strip()})
 
         svc_entry = svc_map.setdefault(svc, {
             "service": svc, "category": _classify(svc),
