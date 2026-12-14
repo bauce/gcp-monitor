@@ -762,6 +762,99 @@ class BackendTests(unittest.TestCase):
         ft_map = {x["key"]: x for x in payload["free_tier"]}
         self.assertEqual(ft_map["gce_e2_micro"]["used"], 215.5)
 
+    def test_process_bigquery_rows_extracts_latest_export_time(self):
+        now = datetime(2026, 12, 13, 12, 0, tzinfo=timezone.utc)
+        rows_with_ts = [
+            SimpleNamespace(
+                d="2026-12-10", cur="USD", svc="Cloud Storage", sku="Standard Storage", unit="GiB-mo",
+                amt=2.0, gross=0.04, cred=-0.04, c_free=-0.04, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+                max_export_time=datetime(2026, 12, 13, 8, 0),  # naive -> UTC
+            ),
+            SimpleNamespace(
+                d="2026-12-11", cur="USD", svc="Compute Engine", sku="E2 Micro", unit="hour",
+                amt=10.0, gross=0.08, cred=-0.08, c_free=-0.08, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+                max_export_time="2026-12-13T10:30:00Z",
+            ),
+        ]
+        res = backend._process_bigquery_rows(rows_with_ts, "2026-12", now=now)
+        self.assertIsNotNone(res)
+        self.assertEqual(res["bq_last_updated"], "2026-12-13T10:30:00+00:00")
+
+        rows_no_ts = [
+            SimpleNamespace(
+                d="2026-12-10", cur="USD", svc="Cloud Storage", sku="Standard Storage", unit="GiB-mo",
+                amt=2.0, gross=0.04, cred=-0.04, c_free=-0.04, c_promo=0.0, c_sud=0.0, c_cud=0.0,
+            ),
+        ]
+        res_no_ts = backend._process_bigquery_rows(rows_no_ts, "2026-12", now=now)
+        self.assertIsNone(res_no_ts["bq_last_updated"])
+
+    def test_metadata_and_free_tier_sources_across_modes(self):
+        current_month = datetime.now(timezone.utc).strftime("%Y-%m")
+        fake_bq = {
+            "currency": "USD",
+            "summary": {"gross_cost": 1.0, "credits_total": -1.0, "net_cost": 0.0, "credits_breakdown": {}, "days_elapsed": 15, "days_in_month": 31, "projected_net": 0.0},
+            "daily_trend": [],
+            "services": [],
+            "categories": {},
+            "ft_usage": {"gce_e2_micro": 24.0, "gcs_storage": 2.0},
+            "bq_last_updated": "2026-12-15T06:00:00+00:00",
+        }
+        mon_res = _empty_mon_res(
+            usage={"cloud_run_instance_time": 100.0},
+            vm_uptime_by_id={"101": 120.0},
+            vm_meta_by_id={"101": {"id": "101", "name": "free-vm", "region": "us-central1", "machine_type": "e2-micro"}},
+        )
+        with (
+            patch.object(backend, "API_KEY", ""),
+            patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
+            patch.object(backend, "CACHE_TTL_SECONDS", 0),
+            patch.object(backend, "_query_bigquery", return_value=fake_bq),
+            patch.object(backend, "_query_monitoring", return_value=mon_res),
+            patch.object(backend, "_query_deleted_vm_audit_configs", return_value=(None, [])),
+            patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
+            patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
+        ):
+            body, status, _ = backend.gcp_monitor(FakeRequest(args={"month": current_month}))
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertEqual(data["meta"]["data_source"], "bigquery+monitoring")
+            self.assertTrue(data["meta"]["bigquery_configured"])
+            self.assertEqual(data["meta"]["bq_last_updated"], "2026-12-15T06:00:00+00:00")
+            self.assertFalse(data["meta"]["cr_specs_exact"])
+            self.assertTrue(data["meta"]["is_current_month"])
+            ft_map = {x["key"]: x for x in data["free_tier"]}
+            self.assertEqual(ft_map["gce_e2_micro"]["source"], "monitoring")
+            self.assertEqual(ft_map["gcs_storage"]["source"], "bigquery")
+            self.assertEqual(ft_map["cloud_run_cpu"]["source"], "estimated")
+            self.assertEqual(ft_map["artifact_registry"]["source"], "none")
+
+        # 回退到 monitoring_estimate 模式
+        mon_est_res = _empty_mon_res(
+            usage={"cloud_run_requests": 5000.0, "cloud_run_instance_time": 100.0},
+        )
+        with (
+            patch.object(backend, "API_KEY", ""),
+            patch.object(backend, "BILLING_BQ_TABLE", "proj.ds.table"),
+            patch.object(backend, "CACHE_TTL_SECONDS", 0),
+            patch.object(backend, "_query_bigquery", return_value=None),
+            patch.object(backend, "_query_monitoring", return_value=mon_est_res),
+            patch.object(backend, "_query_compute_inventory", return_value=(None, [])),
+            patch.object(backend, "_query_cloud_run_specs", return_value=(None, [])),
+            patch.object(backend, "_query_artifact_registry_storage", return_value=(None, [])),
+        ):
+            body, status, _ = backend.gcp_monitor(FakeRequest(args={"month": current_month}))
+            self.assertEqual(status, 200)
+            data = json.loads(body)
+            self.assertEqual(data["meta"]["data_source"], "monitoring_estimate")
+            self.assertTrue(data["meta"]["bigquery_configured"])
+            self.assertIsNone(data["meta"]["bq_last_updated"])
+            self.assertFalse(data["meta"]["cr_specs_exact"])
+            ft_map = {x["key"]: x for x in data["free_tier"]}
+            self.assertEqual(ft_map["cloud_run_requests"]["source"], "monitoring")
+            self.assertEqual(ft_map["cloud_run_cpu"]["source"], "estimated")
+            self.assertEqual(ft_map["artifact_registry"]["source"], "none")
+
 
 if __name__ == "__main__":
     unittest.main()

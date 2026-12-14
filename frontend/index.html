@@ -67,6 +67,14 @@
       </div>
     </header>
 
+    <details id="freshnessBar" class="freshness-bar hidden">
+      <summary class="freshness-summary">
+        <span id="freshnessLine" class="freshness-line"></span>
+        <span class="freshness-toggle" aria-hidden="true">明细</span>
+      </summary>
+      <div id="freshnessDetails" class="freshness-details"></div>
+    </details>
+
     <div id="bannerContainer" class="banner-container hidden"></div>
 
     <nav class="tabbar" role="tablist">
@@ -79,25 +87,25 @@
     <main class="main-content">
       <section class="kpi-grid" aria-label="核心费用指标">
         <article class="kpi-card kpi-net">
-          <div class="kpi-label">实付净费用 (Net)</div>
+          <div class="kpi-label"><span>实付净费用 (Net)</span><span id="kpiNetTag" class="src-tag hidden"></span></div>
           <div id="kpiNet" class="kpi-value">--</div>
           <div id="kpiProjected" class="kpi-sub">本月预计 --</div>
         </article>
 
         <article class="kpi-card">
-          <div class="kpi-label">原价总费用 (Gross)</div>
+          <div class="kpi-label"><span>原价总费用 (Gross)</span><span id="kpiGrossTag" class="src-tag hidden"></span></div>
           <div id="kpiGross" class="kpi-value">--</div>
           <div id="kpiDays" class="kpi-sub">已统计 -- 天</div>
         </article>
 
         <article class="kpi-card kpi-credits">
-          <div class="kpi-label">抵扣总额 (Credits)</div>
+          <div class="kpi-label"><span>抵扣总额 (Credits)</span><span id="kpiCreditsTag" class="src-tag hidden"></span></div>
           <div id="kpiCredits" class="kpi-value">--</div>
           <div id="kpiCreditsSub" class="kpi-sub">免费额度 -- · 赠金 --</div>
         </article>
 
         <article class="kpi-card">
-          <div class="kpi-label">Always Free 免费额度</div>
+          <div class="kpi-label"><span>Always Free 免费额度</span><span id="kpiFreeTag" class="src-tag hidden"></span></div>
           <div id="kpiFreeHealth" class="kpi-value">--</div>
           <div id="kpiFreeSub" class="kpi-sub">监控 12 项核心免费指标</div>
         </article>
@@ -108,7 +116,7 @@
           <article class="card card-wide">
             <div class="card-header">
               <div>
-                <h2>每日费用与抵扣趋势</h2>
+                <h2>每日费用与抵扣趋势 <span id="dailyChartTag" class="src-tag hidden"></span></h2>
                 <p class="card-sub">柱状显示原价与抵扣后实付，悬浮或点击柱体查看当日明细</p>
               </div>
               <div class="legend">
@@ -162,7 +170,7 @@
         <article class="card api-usage-card">
           <div class="card-header">
             <div>
-              <h2>GCP API 实时访问次数</h2>
+              <h2>GCP API 实时访问次数 <span id="apiUsageTag" class="src-tag src-live">实时</span></h2>
               <p class="card-sub">本月项目内各已启用 Google Cloud API 调用统计与异常请求分布</p>
             </div>
             <div class="api-usage-badges">
@@ -178,7 +186,7 @@
         <div class="card">
           <div class="card-header">
             <div>
-              <h2>各服务费用与 SKU 用量明细</h2>
+              <h2>各服务费用与 SKU 用量明细 <span id="servicesTag" class="src-tag hidden"></span></h2>
               <p class="card-sub">点击任意服务展开 SKU 级用量、原价、抵扣与净费用</p>
             </div>
           </div>

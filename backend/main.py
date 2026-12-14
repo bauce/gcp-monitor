@@ -827,8 +827,23 @@ def _process_bigquery_rows(
     cb = {"free_tier": 0.0, "promotion": 0.0, "sustained_use": 0.0, "committed_use": 0.0, "other": 0.0}
     total_gross = 0.0
     total_cred = 0.0
+    max_export_dt: datetime | None = None
 
     for r in rows:
+        raw_et = getattr(r, "max_export_time", None)
+        et_dt: datetime | None = None
+        if isinstance(raw_et, datetime):
+            et_dt = raw_et if raw_et.tzinfo is not None else raw_et.replace(tzinfo=timezone.utc)
+        elif isinstance(raw_et, str) and raw_et.strip():
+            try:
+                et_dt = datetime.fromisoformat(raw_et.strip().replace("Z", "+00:00"))
+                if et_dt.tzinfo is None:
+                    et_dt = et_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                et_dt = None
+        if et_dt is not None and (max_export_dt is None or et_dt > max_export_dt):
+            max_export_dt = et_dt
+
         if r.cur:
             currency = r.cur
         g = float(r.gross or 0.0)
@@ -1016,6 +1031,7 @@ def _process_bigquery_rows(
         "services": services,
         "categories": categories,
         "ft_usage": dict(ft_usage),
+        "bq_last_updated": max_export_dt.isoformat() if max_export_dt else None,
     }
 
 
@@ -1064,7 +1080,8 @@ def _query_bigquery(month: str) -> dict[str, Any] | None:
             c.amount, 0)) FROM UNNEST(credits) c), 0)), 6) AS c_sud,
           ROUND(SUM(IFNULL((SELECT SUM(IF(
             NOT (UPPER(c.type) LIKE '%FREE_TIER%' OR UPPER(c.type) LIKE '%SUSTAINED%') AND UPPER(c.type) LIKE '%COMMITTED%',
-            c.amount, 0)) FROM UNNEST(credits) c), 0)), 6) AS c_cud
+            c.amount, 0)) FROM UNNEST(credits) c), 0)), 6) AS c_cud,
+          MAX(export_time) AS max_export_time
         FROM `{BILLING_BQ_TABLE}`
         WHERE invoice.month = @m
           AND export_time >= @p_start
@@ -1327,21 +1344,41 @@ def _build_free_tier(
     mon_u: dict[str, float],
     extra_notes: dict[str, str] | None = None,
     prefer_max: bool = False,
+    estimated_keys: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     items = []
     for key, name, group, limit, unit, note in ALWAYS_FREE_QUOTAS:
         bq_val = float(bq_u.get(key, 0.0) or 0.0)
         mon_val = float(mon_u.get(key, 0.0) or 0.0)
         if prefer_max and key in CUMULATIVE_FREE_TIER_KEYS:
-            used = round(max(bq_val, mon_val), 2)
+            if mon_val > bq_val and mon_val > 0:
+                used = round(mon_val, 2)
+                src = "estimated" if (estimated_keys and key in estimated_keys) else "monitoring"
+            elif bq_val > 0:
+                used = round(bq_val, 2)
+                src = "bigquery"
+            else:
+                used = 0.0
+                src = "none"
         else:
-            used = round(bq_val, 2) if bq_val > 0 else round(mon_val, 2)
+            if bq_val > 0:
+                used = round(bq_val, 2)
+                src = "bigquery"
+            elif mon_val > 0:
+                used = round(mon_val, 2)
+                src = "estimated" if (estimated_keys and key in estimated_keys) else "monitoring"
+            else:
+                used = 0.0
+                src = "none"
         pct = round((used / limit) * 100, 1) if limit > 0 else 0.0
         status = "exceeded" if pct >= 100 else ("warning" if pct >= 80 else "ok")
         final_note = note
         if extra_notes and key in extra_notes and (used == 0 or key in ("cloud_run_cpu", "cloud_run_mem")):
             final_note = f"{note}（{extra_notes[key]}）"
-        items.append({"key": key, "name": name, "group": group, "used": used, "limit": limit, "unit": unit, "percent": pct, "status": status, "note": final_note})
+        items.append({
+            "key": key, "name": name, "group": group, "used": used, "limit": limit,
+            "unit": unit, "percent": pct, "status": status, "note": final_note, "source": src,
+        })
     return items
 
 
@@ -1704,7 +1741,16 @@ def _build_monitoring_estimate(
     if artifact_registry is None:
         extra_ft_notes["artifact_registry"] = "无权限读取，请授权 roles/artifactregistry.reader 后重试"
 
-    free_tier = _build_free_tier({}, mon_u_enriched, extra_notes=extra_ft_notes)
+    estimated_ft_keys = set() if cr_specs_exact else {"cloud_run_cpu", "cloud_run_mem"}
+    if not is_current_month and inventory:
+        estimated_ft_keys.add("gce_pd")
+
+    free_tier = _build_free_tier(
+        {},
+        mon_u_enriched,
+        extra_notes=extra_ft_notes,
+        estimated_keys=estimated_ft_keys,
+    )
 
     total_gross = round(vm_gross + net_gross + total_storage_gross + cr_gross + log_gross, 2)
     total_cred = round(vm_cred + net_cred + total_storage_cred + cr_cred + log_cred, 2)
@@ -1837,6 +1883,10 @@ def _build_monitoring_estimate(
             "billing_period": month,
             "currency": DEFAULT_CURRENCY,
             "data_source": "monitoring_estimate",
+            "bigquery_configured": bool(BILLING_BQ_TABLE),
+            "bq_last_updated": None,
+            "cr_specs_exact": cr_specs_exact,
+            "is_current_month": is_current_month,
             "last_updated": cur_now.isoformat(),
             "warnings": local_warnings,
         },
@@ -2028,11 +2078,13 @@ def gcp_monitor(request):
         if artifact_registry is None:
             extra_ft_notes["artifact_registry"] = "无权限读取，请授权 roles/artifactregistry.reader 后重试"
 
+        estimated_ft_keys = set() if cr_specs_exact else {"cloud_run_cpu", "cloud_run_mem"}
         free_tier = _build_free_tier(
             bq_data.get("ft_usage", {}),
             mon_usage,
             extra_notes=extra_ft_notes,
             prefer_max=is_current_month,
+            estimated_keys=estimated_ft_keys,
         )
         has_monitoring = any(v > 0 for v in mon_usage.values()) or bool(api_usage.get("total_requests"))
         payload = {
@@ -2041,6 +2093,10 @@ def gcp_monitor(request):
                 "billing_period": month,
                 "currency": bq_data["currency"],
                 "data_source": "bigquery+monitoring" if has_monitoring else "bigquery",
+                "bigquery_configured": bool(BILLING_BQ_TABLE),
+                "bq_last_updated": bq_data.get("bq_last_updated"),
+                "cr_specs_exact": cr_specs_exact,
+                "is_current_month": is_current_month,
                 "last_updated": datetime.now(timezone.utc).isoformat(),
                 "warnings": warnings,
             },
